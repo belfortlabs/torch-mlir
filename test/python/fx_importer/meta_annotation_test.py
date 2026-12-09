@@ -164,3 +164,49 @@ def test_lift_user_attrs_through_pipeline():
         annotate=annotate,
     )
     print(m)
+
+
+class ConvNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(3, 4, 3)
+        self.act = nn.ReLU6()
+        self.pool = nn.MaxPool2d(2)
+        self.fc = nn.Linear(36, 5)
+
+    def forward(self, x):
+        return self.fc(torch.flatten(self.pool(self.act(self.conv(x))), 1))
+
+
+# Attrs describe the result of the op they are attached to, so they end up on
+# the one linalg op that produces that result: the convolution, the last
+# generic of the decomposed ReLU6, the pooling op, and the bias add of the
+# decomposed linear (not its matmul).
+#
+# CHECK-LABEL: test_user_attrs_on_result_producing_ops
+# CHECK-NOT:   my.
+# CHECK:       linalg.conv_2d_nchw_fchw {{.*}}my.conv_hi = 1.000000e+00 : f64
+# CHECK-NOT:   my.
+# CHECK:       linalg.generic {{.*}}attrs = {my.act_hi = 6.000000e+00 : f64}
+# CHECK-NOT:   my.
+# CHECK:       linalg.pooling_nchw_max {{.*}}my.pool_hi = 6.000000e+00 : f64
+# CHECK-NOT:   my.
+# CHECK:       linalg.matmul
+# CHECK-NOT:   my.
+# CHECK:       linalg.generic {{.*}}attrs = {my.fc_hi = 2.000000e+00 : f64}
+# CHECK-NOT:   my.
+@run
+def test_user_attrs_on_result_producing_ops():
+    def annotate(prog):
+        assert annotate_module(prog, "conv", {"my.conv_hi": 1.0}) == 1
+        assert annotate_module(prog, "act", {"my.act_hi": 6.0}) == 1
+        assert annotate_module(prog, "pool", {"my.pool_hi": 6.0}) == 1
+        assert annotate_module(prog, "fc", {"my.fc_hi": 2.0}) == 1
+
+    m = fx.export_and_import(
+        ConvNet(),
+        torch.randn(1, 3, 8, 8),
+        output_type=OutputType.LINALG_ON_TENSORS,
+        annotate=annotate,
+    )
+    print(m)

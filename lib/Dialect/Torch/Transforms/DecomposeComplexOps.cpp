@@ -13290,6 +13290,32 @@ public:
 } // namespace
 
 namespace {
+// Forwards the user attributes (`mlir.user.*`) of a decomposed op to the op
+// that produces its replacement value. The attributes describe the result of
+// the op they are attached to (on an op with several results, the first
+// result), and the replacement value is that same result, so they stay valid
+// on its producer. The ops that compute the intermediate values of the
+// decomposition get no attributes. Decompositions that go through several
+// patterns forward the attributes at each step.
+//
+// Nothing is forwarded when the replacement value is not the first result of
+// an op (a block argument, or a later result of an op with several results)
+// or is a constant. Patterns that replace the uses of a result and erase the
+// op without calling `replaceOp` are not seen here.
+struct UserAttrForwardingListener : public RewriterBase::Listener {
+  using RewriterBase::Listener::notifyOperationReplaced;
+  void notifyOperationReplaced(Operation *op, ValueRange replacement) override {
+    if (replacement.empty())
+      return;
+    auto result = dyn_cast_if_present<OpResult>(replacement.front());
+    if (!result || result.getResultNumber() != 0)
+      return;
+    Operation *producer = result.getOwner();
+    if (producer->hasTrait<mlir::OpTrait::ConstantLike>())
+      return;
+    forwardUserAttrs(op, producer);
+  }
+};
 
 class DecomposeComplexOpsPass
     : public impl::DecomposeComplexOpsBase<DecomposeComplexOpsPass> {
@@ -13630,6 +13656,8 @@ public:
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);
     config.setMaxIterations(GreedyRewriteConfig::kNoLimit);
+    UserAttrForwardingListener userAttrForwarding;
+    config.setListener(&userAttrForwarding);
 
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                      config))) {
