@@ -1827,14 +1827,7 @@ public:
     // attrs (dialect-internal flags) into linalg ops; the
     // `torch-lift-user-attrs` pass at the end of the lowering pipeline
     // strips the prefix to expose the user's chosen names.
-    constexpr StringLiteral kUserAttrPrefix("mlir.user.");
-    if (auto linalgGeneric =
-            dyn_cast_or_null<linalg::GenericOp>(generic.getDefiningOp())) {
-      for (NamedAttribute attr : op->getDiscardableAttrs()) {
-        if (attr.getName().getValue().starts_with(kUserAttrPrefix))
-          linalgGeneric->setAttr(attr.getName(), attr.getValue());
-      }
-    }
+    torch_to_linalg::forwardUserAttrsToResult(op, generic);
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, generic);
     return success();
   }

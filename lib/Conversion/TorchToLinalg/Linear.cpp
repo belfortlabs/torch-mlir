@@ -199,6 +199,7 @@ public:
     // type of `op`. The constraints on later linalg ops means that the result
     // of the MatmulOp will have this type too. So cast it to the desired type
     // so that in the end we have the original result type.
+    torch_to_linalg::forwardUserAttrsToResult(op, matmul);
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, matmul);
 
     return success();
@@ -355,6 +356,7 @@ public:
         }
         matmul = tensor::CollapseShapeOp::create(rewriter, loc, resultType,
                                                  matmul, reassociation);
+        torch_to_linalg::forwardUserAttrsToResult(op, matmul);
         rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
         return success();
       }
@@ -380,6 +382,7 @@ public:
         dotProd = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, dotProd, resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, dotProd);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, dotProd);
       return success();
     }
@@ -401,6 +404,7 @@ public:
         matmul = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, matmul, resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, matmul);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
       return success();
     }
@@ -422,6 +426,7 @@ public:
         matmul = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, matmul, resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, matmul);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
       return success();
     }
@@ -452,6 +457,7 @@ public:
         matmul = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, matmul, resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, matmul);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
       return success();
     }
@@ -548,6 +554,7 @@ public:
                                   rhsZeroPoint},
                        zeroTensor)
                        .getResult(0);
+          torch_to_linalg::forwardUserAttrsToResult(op, matmul);
           rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType,
                                                       matmul);
           return success();
@@ -560,6 +567,7 @@ public:
           matmul = torch_to_linalg::convertTensorToElementType(
               rewriter, loc, matmul, resultElementType);
         }
+        torch_to_linalg::forwardUserAttrsToResult(op, matmul);
         rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, matmul);
         return success();
       }
@@ -629,6 +637,7 @@ public:
         }
         Value expandResult = tensor::ExpandShapeOp::create(
             rewriter, loc, resultType, batchMatMul, reassociation);
+        torch_to_linalg::forwardUserAttrsToResult(op, expandResult);
         rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType,
                                                     expandResult);
         return success();
@@ -684,6 +693,7 @@ public:
         finalRes = torch_to_linalg::convertTensorToElementType(
             rewriter, loc, finalRes, resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, finalRes);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, finalRes);
       return success();
     }
@@ -761,6 +771,7 @@ public:
                                                         resultElementType);
     }
 
+    torch_to_linalg::forwardUserAttrsToResult(op, bmm);
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, bmm);
     return success();
   }
@@ -1229,6 +1240,7 @@ public:
         conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
                                                            resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, conv);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
       return success();
     }
@@ -1290,6 +1302,7 @@ public:
         conv = torch_to_linalg::convertTensorToElementType(rewriter, loc, conv,
                                                            resultElementType);
       }
+      torch_to_linalg::forwardUserAttrsToResult(op, conv);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
       return success();
     }
@@ -1393,6 +1406,7 @@ public:
         conv = squeezeOutputInfo.value();
       }
 
+      torch_to_linalg::forwardUserAttrsToResult(op, conv);
       rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
       return success();
     }
@@ -1555,6 +1569,7 @@ public:
       }
       conv = squeezeOutputInfo.value();
     }
+    torch_to_linalg::forwardUserAttrsToResult(op, conv);
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType, conv);
     return success();
   }

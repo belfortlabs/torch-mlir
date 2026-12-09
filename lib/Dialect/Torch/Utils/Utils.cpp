@@ -755,3 +755,11 @@ Type Torch::getDefaultAccType(PatternRewriter &rewriter, Type inputType) {
     return rewriter.getI64Type();
   return inputType;
 }
+
+void Torch::forwardUserAttrs(Operation *from, Operation *to) {
+  for (NamedAttribute attr : from->getDiscardableAttrs()) {
+    if (attr.getName().getValue().starts_with(kUserAttrPrefix) &&
+        !to->hasAttr(attr.getName()))
+      to->setAttr(attr.getName(), attr.getValue());
+  }
+}

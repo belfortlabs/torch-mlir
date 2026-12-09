@@ -769,3 +769,13 @@ Value torch_to_linalg::flipTensor(PatternRewriter &rewriter, Location loc,
           .getResult(0);
   return flipped;
 }
+
+void torch_to_linalg::forwardUserAttrsToResult(Operation *from, Value result) {
+  Operation *producer = result.getDefiningOp();
+  while (producer &&
+         isa<tensor::CastOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp>(
+             producer))
+    producer = producer->getOperand(0).getDefiningOp();
+  if (producer && isa<linalg::LinalgOp>(producer))
+    forwardUserAttrs(from, producer);
+}

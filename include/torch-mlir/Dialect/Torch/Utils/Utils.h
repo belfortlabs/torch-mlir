@@ -158,6 +158,15 @@ LogicalResult getPermutedType(BaseTensorType inType,
                               SmallVector<int64_t> permuteDims,
                               Type &permutedType);
 
+/// Prefix of the user attributes that frontends attach to torch ops (the FX
+/// importer emits `node.meta["mlir.attrs"]` this way). The
+/// `torch-lift-user-attrs` pass strips it at the end of the backend pipelines.
+inline constexpr StringLiteral kUserAttrPrefix("mlir.user.");
+
+/// Copies the user attributes (`mlir.user.*`) of `from` onto `to`. Attributes
+/// that `to` already carries are kept.
+void forwardUserAttrs(Operation *from, Operation *to);
+
 } // namespace Torch
 } // namespace torch
 } // namespace mlir

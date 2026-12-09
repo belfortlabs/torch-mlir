@@ -115,6 +115,17 @@ LogicalResult permuteTensor(Operation *op, PatternRewriter &rewriter,
 Value flipTensor(PatternRewriter &rewriter, Location loc, Value input,
                  SmallVector<int64_t> axis);
 
+// Forwards the user attributes (`mlir.user.*`) of the torch op `from` to the
+// linalg op that produces `result`, the value that replaces the torch op's
+// (first) result. The attributes describe the torch op's result, so they go
+// onto the linalg op that produces that result, not onto the ops that compute
+// intermediate values. Ops between that linalg op and `result` that only
+// change the shape (tensor.cast, tensor.collapse_shape, tensor.expand_shape)
+// are looked through; a linalg op that converts the element type or
+// transposes the result counts as the producer. Nothing is forwarded if no
+// linalg op is found.
+void forwardUserAttrsToResult(Operation *from, Value result);
+
 } // namespace torch_to_linalg
 } // namespace torch
 } // namespace mlir

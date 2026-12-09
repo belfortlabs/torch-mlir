@@ -734,6 +734,8 @@ public:
         return rewriter.notifyMatchFailure(op, "unable to compute maxpool3d");
     }
 
+    // With indices, the user attributes describe the pooled values.
+    torch_to_linalg::forwardUserAttrsToResult(op, maxPool);
     Value outMaxPool = tensor::CastOp::create(rewriter, op->getLoc(),
                                               maxPoolResultType, maxPool);
     SmallVector<Value> outResult({outMaxPool});
@@ -1253,6 +1255,7 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::
             b.createOrFold<linalg::YieldOp>(loc, avg);
           })
           .getResult(0);
+  torch_to_linalg::forwardUserAttrsToResult(op, avgPool);
   rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, avgPool);
   return success();
 }
@@ -1297,6 +1300,7 @@ LogicalResult ConvertAtenAvgPoolOp<OpTy, PoolingOpTy, Dim>::
             linalg::YieldOp::create(b, loc, avg);
           })
           .getResult(0);
+  torch_to_linalg::forwardUserAttrsToResult(op, avgPool);
   rewriter.replaceOpWithNewOp<tensor::CastOp>(op, resultType, avgPool);
   return success();
 }
@@ -1425,6 +1429,8 @@ public:
                           const SmallVector<AffineExpr> &auxTensorExprs,
                           const SmallVector<AffineExpr> &outputExprs) {
     Location loc = op->getLoc();
+    // The user attributes describe the pooled values, the first result.
+    torch_to_linalg::forwardUserAttrsToResult(op, adaptivePoolOutput);
     Value maxValues =
         tensor::CastOp::create(rewriter, loc, outputType, adaptivePoolOutput);
     Value outputIndices =
@@ -1508,6 +1514,7 @@ public:
           linalg::YieldOp::create(b, loc, q);
         });
 
+    torch_to_linalg::forwardUserAttrsToResult(op, output->getResult(0));
     rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outputType,
                                                 output.getResultTensors());
     return success();
