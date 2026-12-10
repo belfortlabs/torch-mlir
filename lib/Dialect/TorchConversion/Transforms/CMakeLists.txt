@@ -5,12 +5,14 @@ set(LinkedLibs
   MLIRLinalgTransforms
   MLIRMemRefTransforms
   MLIRPass
+  MLIRTensorDialect
   MLIRTosaTransforms
+  MLIRTransformUtils
   MLIRVectorTransforms
   TorchMLIRTorchConversionDialect
   TorchMLIRTorchDialect
+  TorchMLIRTorchUtils
   TorchMLIRTorchPasses
-  TorchMLIRConversionPasses
   )
 
 if(TORCH_MLIR_ENABLE_STABLEHLO)

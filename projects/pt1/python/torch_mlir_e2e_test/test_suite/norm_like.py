@@ -165,6 +165,46 @@ def BatchNorm1DStaticShapeModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class BatchNormInferenceF16Module(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 2, 3], torch.float16, True),
+            ([2], torch.float16, True),
+            ([2], torch.float16, True),
+            ([2], torch.float16, True),
+            ([2], torch.float16, True),
+        ]
+    )
+    def forward(self, x, weight, bias, running_mean, running_var):
+        return torch.ops.aten.batch_norm(
+            x,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            training=False,
+            momentum=0.1,
+            eps=0.5,
+            cudnn_enabled=False,
+        )
+
+
+@register_test_case(module_factory=lambda: BatchNormInferenceF16Module())
+def BatchNormInferenceF16Module_basic(module, tu: TestUtils):
+    module.forward(
+        tu.rand(2, 2, 3).to(torch.float16),
+        tu.rand(2).to(torch.float16),
+        tu.rand(2).to(torch.float16),
+        tu.rand(2).to(torch.float16),
+        tu.rand(2).to(torch.float16),
+    )
+
+
+# ==============================================================================
+
+
 class NativeBatchNorm1DModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -620,6 +660,36 @@ def LayerNormModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class LayerNormNoBiasModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ly = torch.nn.LayerNorm([2, 2, 3], bias=False)
+        self.ly.eval()
+        self.ly.weight = torch.nn.Parameter(
+            torch.tensor(
+                [[[3.0, 2.0, 4.0], [2.0, 3.0, 3.0]], [[3.0, 2.0, 4.0], [2.0, 3.0, 3.0]]]
+            )
+        )
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 5, 2, 2, 3], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return self.ly(x)
+
+
+@register_test_case(module_factory=lambda: LayerNormNoBiasModule())
+def LayerNormNoBiasModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 5, 2, 2, 3))
+
+
+# ==============================================================================
+
+
 class LayerNormLastDimModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -732,6 +802,30 @@ def AtenInstanceNormModuleFp16_basic(module, tu: TestUtils):
     module.forward(x, w, b)
 
 
+class AtenInstanceNormDynamicModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1, -1, -1], torch.float32, True),
+            ([-1], torch.float32, True),
+            ([-1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, w, b):
+        return torch.ops.aten.instance_norm(
+            x, w, b, None, None, True, 0.0, 1e-05, False
+        )
+
+
+@register_test_case(module_factory=lambda: AtenInstanceNormDynamicModule())
+def AtenInstanceNormDynamicModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 3, 4, 5), tu.rand(3), tu.rand(3))
+
+
 # ==============================================================================
 class RMSNormModule(torch.nn.Module):
     def __init__(self):
@@ -753,6 +847,28 @@ class RMSNormModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: RMSNormModule())
 def RMSNormModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(8, 9, 1, 2, 4), tu.rand(1, 2, 4))
+
+
+class RMSNormZeroExtentModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([0, 1], torch.float32, True),
+            ([1], torch.float32, True),
+        ]
+    )
+    def forward(self, x, weight):
+        list = [1]
+        return torch.ops.aten.rms_norm(x, list, weight, eps=0.5)
+
+
+@register_test_case(module_factory=lambda: RMSNormZeroExtentModule())
+def RMSNormZeroExtentModule_basic(module, tu: TestUtils):
+    module.forward(torch.empty(0, 1), tu.rand(1))
 
 
 class RMSNormWithoutEpsModule(torch.nn.Module):

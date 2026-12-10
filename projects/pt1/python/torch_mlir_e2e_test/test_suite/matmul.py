@@ -757,6 +757,35 @@ def AtenIntMM_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class AtenIntMMMixedSigni8(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+            ([4, 3], torch.int8, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch._int_mm(x, y)
+
+
+# Values above 127 on the unsigned operand are where a sign-extended cast would
+# silently differ from the reference, so the range is exercised in full.
+@register_test_case(module_factory=lambda: AtenIntMMMixedSigni8())
+def AtenIntMMMixedSigni8_basic(module, tu: TestUtils):
+    module.forward(
+        tu.randint(3, 4, low=0, high=255).to(torch.uint8),
+        tu.randint(4, 3, low=-128, high=127).to(torch.int8),
+    )
+
+
+# ==============================================================================
+
+
 class AtenMatmulQint8VM(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1059,6 +1088,28 @@ def AtenLinear2D_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class AtenLinearZeroBatch(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([0, 4], torch.float32, True),
+            ([3, 4], torch.float32, True),
+            ([3], torch.float32, True),
+        ]
+    )
+    def forward(self, a, b, c):
+        return torch.ops.aten.linear(a, b, c)
+
+
+@register_test_case(module_factory=lambda: AtenLinearZeroBatch())
+def AtenLinearZeroBatch_basic(module, tu: TestUtils):
+    module.forward(torch.empty(0, 4), tu.rand(3, 4), tu.rand(3))
+
+
+# ==============================================================================
+
+
 class AtenLinear3DBias(torch.nn.Module):
     @export
     @annotate_args(
@@ -1321,3 +1372,39 @@ class AtenOuterF32F64(torch.nn.Module):
 @register_test_case(module_factory=lambda: AtenOuterF32F64())
 def AtenOuterF32F64_basic(module, tu: TestUtils):
     module.forward(tu.rand(4), tu.rand(3).to(torch.float64))
+
+
+# ==============================================================================
+
+
+class AtenOuterUInt8Int(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([-1], torch.uint8, True), ([-1], torch.int64, True)])
+    def forward(self, a, b):
+        return torch.ops.aten.outer(a, b)
+
+
+@register_test_case(module_factory=lambda: AtenOuterUInt8Int())
+def AtenOuterUInt8Int_basic(module, tu: TestUtils):
+    module.forward(tu.randint(4, low=128, high=256).to(torch.uint8), tu.randint(3))
+
+
+# ==============================================================================
+
+
+class AtenOuterFloatUInt8(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([-1], torch.float32, True), ([-1], torch.uint8, True)])
+    def forward(self, a, b):
+        return torch.ops.aten.outer(a, b)
+
+
+@register_test_case(module_factory=lambda: AtenOuterFloatUInt8())
+def AtenOuterFloatUInt8_basic(module, tu: TestUtils):
+    module.forward(tu.rand(4), tu.randint(3, low=128, high=256).to(torch.uint8))

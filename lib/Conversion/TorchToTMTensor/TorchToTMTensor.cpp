@@ -60,10 +60,17 @@ namespace mlir::torch {
 // that these patterns become mostly mechanical associations of
 // "aten.foo -> linalg.foo".
 
+// `elementType` is signless, so `isUnsigned` comes from the torch dtype.
 static TypedAttr getNumericLimit(PatternRewriter &rewriter, Type elementType,
-                                 bool allowNonFinites, bool getMin = true) {
+                                 bool allowNonFinites, bool getMin = true,
+                                 bool isUnsigned = false) {
   auto bitWidth = elementType.getIntOrFloatBitWidth();
   if (llvm::isa<mlir::IntegerType>(elementType)) {
+    if (isUnsigned) {
+      return rewriter.getIntegerAttr(elementType,
+                                     getMin ? APInt::getMinValue(bitWidth)
+                                            : APInt::getMaxValue(bitWidth));
+    }
     if (getMin) {
       return rewriter.getIntegerAttr(elementType,
                                      APInt::getSignedMinValue(bitWidth));
@@ -259,20 +266,20 @@ static Value createTMTensorScanOp(
   return scanOp->getResult(0);
 }
 
-static FailureOr<Value> createIntOrFloatCompareOp(PatternRewriter &rewriter,
-                                                  Location loc,
-                                                  Type elementType, Value lhs,
-                                                  Value rhs, bool isDescending,
-                                                  bool isEqual) {
+// `elementType` is signless, so `isUnsigned` comes from the torch dtype.
+static FailureOr<Value>
+createIntOrFloatCompareOp(PatternRewriter &rewriter, Location loc,
+                          Type elementType, Value lhs, Value rhs,
+                          bool isDescending, bool isEqual, bool isUnsigned) {
 
   Value compareOp;
-  if (auto intType = dyn_cast<mlir::IntegerType>(elementType)) {
+  if (isa<mlir::IntegerType>(elementType)) {
     // Case for using arith::CmpIOp.
     arith::CmpIPredicate g =
         isEqual ? arith::CmpIPredicate::sge : arith::CmpIPredicate::sgt;
     arith::CmpIPredicate l =
         isEqual ? arith::CmpIPredicate::sle : arith::CmpIPredicate::slt;
-    if (intType.isUnsignedInteger()) {
+    if (isUnsigned) {
       g = isEqual ? arith::CmpIPredicate::uge : arith::CmpIPredicate::ugt;
       l = isEqual ? arith::CmpIPredicate::ule : arith::CmpIPredicate::ult;
     }
@@ -302,7 +309,7 @@ static FailureOr<SmallVector<Value>>
 createTMTensorSortOp(PatternRewriter &rewriter, Location sortOpLoc,
                      llvm::ArrayRef<Value> operands,
                      llvm::ArrayRef<Type> elementTypes, int64_t dimension,
-                     bool isStable, bool isDescending) {
+                     bool isStable, bool isDescending, bool isUnsigned) {
   // Step 1. Create TMTensor::SortOp structure.
   SmallVector<Type> sortResultTypes;
   for (Value val : operands) {
@@ -325,7 +332,7 @@ createTMTensorSortOp(PatternRewriter &rewriter, Location sortOpLoc,
   // Step 3. Create comparison op which will be used as the sorting predicate.
   auto compareOpRetVal = createIntOrFloatCompareOp(
       rewriter, loc, elementTypes[0], block->getArgument(0),
-      block->getArgument(1), isDescending, true);
+      block->getArgument(1), isDescending, true, isUnsigned);
 
   if (failed(compareOpRetVal))
     return rewriter.notifyMatchFailure(
@@ -339,7 +346,7 @@ createTMTensorSortOp(PatternRewriter &rewriter, Location sortOpLoc,
 static FailureOr<SmallVector<Value>> createTMTensorTopkOp(
     PatternRewriter &rewriter, Location topkOpLoc, llvm::ArrayRef<Value> inputs,
     llvm::ArrayRef<Value> outputs, llvm::ArrayRef<Type> elementTypes,
-    int64_t dimension, bool isMinK) {
+    int64_t dimension, bool isMinK, bool isUnsigned) {
 
   // Generate output types.
   SmallVector<Type> topkResultTypes;
@@ -365,7 +372,8 @@ static FailureOr<SmallVector<Value>> createTMTensorTopkOp(
   // swap.
   auto compareOpRetVal = createIntOrFloatCompareOp(
       rewriter, loc, elementTypes[0], block->getArgument(0),
-      block->getArgument(1), /*isDescending=*/!isMinK, /*isEqual=*/false);
+      block->getArgument(1), /*isDescending=*/!isMinK, /*isEqual=*/false,
+      isUnsigned);
 
   // Check if correct element types are passed.
   if (failed(compareOpRetVal))
@@ -457,6 +465,9 @@ public:
     if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim)))
       return rewriter.notifyMatchFailure(op,
                                          "unimplemented: dim is not constant");
+    dim = toPositiveDim(dim, selfType.getRank());
+    if (!isValidDim(dim, selfType.getRank()))
+      return rewriter.notifyMatchFailure(op, "dim is statically invalid");
 
     // Get the inputs reformatted for the TMScatterOp
     auto [indices, updates] =
@@ -604,6 +615,25 @@ public:
   }
 };
 } // namespace
+
+/// Wraps the negative entries of the index tensor `index` around the size of
+/// `input` along `dim`.
+static Value wrapNegativeIndices(OpBuilder &b, Location loc, Value input,
+                                 Value index, int64_t dim) {
+  auto indexType = cast<ValueTensorType>(index.getType());
+  Value cstZero = Torch::ConstantIntOp::create(b, loc, 0);
+  Value cstOne = Torch::ConstantIntOp::create(b, loc, 1);
+  Value cstDim = Torch::ConstantIntOp::create(b, loc, dim);
+  Value dimSize = AtenSizeIntOp::create(b, loc, input, cstDim);
+  Value isNegative =
+      AtenLtScalarOp::create(b, loc,
+                             indexType.getWithSizesAndDtype(
+                                 indexType.getOptionalSizes(), b.getI1Type()),
+                             index, cstZero);
+  Value wrapped =
+      AtenAddScalarOp::create(b, loc, indexType, index, dimSize, cstOne);
+  return AtenWhereSelfOp::create(b, loc, indexType, isNegative, wrapped, index);
+}
 
 namespace {
 
@@ -890,7 +920,8 @@ public:
     for (int i = 0, s = optionalIndicesList.size(); i < s; ++i) {
       if (isa<Torch::NoneType>(optionalIndicesList[i].getType()))
         continue;
-      indicesList.push_back(optionalIndicesList[i]);
+      indicesList.push_back(
+          wrapNegativeIndices(rewriter, loc, input, optionalIndicesList[i], i));
       indicesMap.push_back(i);
 
       auto indexTy = cast<ValueTensorType>(indicesList.back().getType());
@@ -1258,6 +1289,11 @@ public:
         cast<RankedTensorType>(adaptor.getSrc().getType());
 
     Value self = adaptor.getSelf();
+    // The builtin element types are signless, so the signedness comes from
+    // the torch dtype.
+    bool isUnsigned = cast<BaseTensorType>(op.getSelf().getType())
+                          .getDtype()
+                          .isUnsignedInteger();
 
     if (selfType.getRank() != indexType.getRank() ||
         indexType.getRank() != srcType.getRank())
@@ -1333,14 +1369,14 @@ public:
         // type
         TypedAttr minAttr = getNumericLimit(rewriter, srcType.getElementType(),
                                             this->allowNonFinites,
-                                            /*getMin=*/true);
+                                            /*getMin=*/true, isUnsigned);
         normalizationValue = arith::ConstantOp::create(rewriter, loc, minAttr);
       } else if (reduceEnum == torch_upstream::ReductionType::MIN) {
         // Set the values in the input tensor to the largest element of that
         // type
         TypedAttr maxAttr = getNumericLimit(rewriter, srcType.getElementType(),
                                             this->allowNonFinites,
-                                            /*getMin=*/false);
+                                            /*getMin=*/false, isUnsigned);
         normalizationValue = arith::ConstantOp::create(rewriter, loc, maxAttr);
       }
 
@@ -1393,7 +1429,10 @@ public:
             }
           } else if (reduceEnum == torch_upstream::ReductionType::MAX) {
             if (isa<mlir::IntegerType>(update.getType())) {
-              result = arith::MaxSIOp::create(b, loc, update, current);
+              if (isUnsigned)
+                result = arith::MaxUIOp::create(b, loc, update, current);
+              else
+                result = arith::MaxSIOp::create(b, loc, update, current);
             } else if (isa<mlir::FloatType>(update.getType())) {
               result = arith::MaximumFOp::create(b, loc, update, current);
             } else {
@@ -1401,7 +1440,10 @@ public:
             }
           } else if (reduceEnum == torch_upstream::ReductionType::MIN) {
             if (isa<mlir::IntegerType>(update.getType())) {
-              result = arith::MinSIOp::create(b, loc, update, current);
+              if (isUnsigned)
+                result = arith::MinUIOp::create(b, loc, update, current);
+              else
+                result = arith::MinSIOp::create(b, loc, update, current);
             } else if (isa<mlir::FloatType>(update.getType())) {
               result = arith::MinimumFOp::create(b, loc, update, current);
             } else {
@@ -1446,7 +1488,10 @@ public:
               [&](OpBuilder &b, Location loc, ValueRange args) {
                 Value result;
                 if (llvm::isa<mlir::IntegerType>(args[0].getType())) {
-                  result = arith::DivSIOp::create(b, loc, args[0], args[1]);
+                  if (isUnsigned)
+                    result = arith::DivUIOp::create(b, loc, args[0], args[1]);
+                  else
+                    result = arith::DivSIOp::create(b, loc, args[0], args[1]);
                 } else if (llvm::isa<mlir::FloatType>(args[0].getType())) {
                   result = arith::DivFOp::create(b, loc, args[0], args[1]);
                 } else {
@@ -1539,7 +1584,11 @@ public:
     FailureOr<SmallVector<Value>> sortOpValues =
         createTMTensorSortOp(rewriter, loc, operands, elementTypes,
                              /*dimension=*/dim, /*isStable=*/false,
-                             /*isDescending=*/descending);
+                             /*isDescending=*/descending,
+                             /*isUnsigned=*/
+                             cast<BaseTensorType>(op.getSelf().getType())
+                                 .getDtype()
+                                 .isUnsignedInteger());
     if (failed(sortOpValues))
       return rewriter.notifyMatchFailure(
           loc, "Only Integer and Floating element type expected.");
@@ -1871,63 +1920,64 @@ public:
       mask = genericOp.getResult(0);
     }
 
-    // Broadcast the batch dimensions of the mask:
+    // Broadcast the mask to the expected attention-mask shape:
+    // [..., query_seq_len, key_seq_len].
     if (!isa<Torch::NoneType>(mask.getType())) {
       auto maskTy = cast<RankedTensorType>(mask.getType());
       int64_t rank = maskTy.getRank();
+      // Target mask shape: [..., query_seq_len, key_seq_len].
+      SmallVector<int64_t> targetMaskShape(rank);
+      SmallVector<Value> targetMaskDynDimValues(rank);
+      for (int64_t i = 0; i < rank - 2; ++i) {
+        targetMaskShape[i] = queryTy.getDimSize(i);
+        if (targetMaskShape[i] == ShapedType::kDynamic)
+          targetMaskDynDimValues[i] =
+              tensor::DimOp::create(rewriter, loc, query, i);
+      }
+
+      targetMaskShape[rank - 2] = queryTy.getDimSize(queryTy.getRank() - 2);
+      if (targetMaskShape[rank - 2] == ShapedType::kDynamic)
+        targetMaskDynDimValues[rank - 2] =
+            tensor::DimOp::create(rewriter, loc, query, queryTy.getRank() - 2);
+
+      targetMaskShape[rank - 1] = keyTy.getDimSize(keyTy.getRank() - 2);
+      if (targetMaskShape[rank - 1] == ShapedType::kDynamic)
+        targetMaskDynDimValues[rank - 1] =
+            tensor::DimOp::create(rewriter, loc, key, keyTy.getRank() - 2);
+
       bool needsBroadcast = false;
-      for (int i = 0, s = rank - 2; i < s; ++i) {
-        needsBroadcast |= maskTy.getDimSize(i) != queryTy.getDimSize(i);
+      for (int64_t i = 0; i < rank; ++i) {
+        needsBroadcast |= maskTy.getDimSize(i) != targetMaskShape[i];
       }
 
       if (needsBroadcast) {
-        SmallVector<int64_t> maskShape;
         SmallVector<Value> maskDynDims;
-
         SmallVector<AffineExpr> maskExprs;
-        for (int i = 0, s = rank - 2; i < s; ++i) {
-          maskShape.push_back(queryTy.getDimSize(i));
-
-          if (maskTy.getDimSize(i) != queryTy.getDimSize(i)) {
-            maskExprs.push_back(rewriter.getAffineConstantExpr(0));
-          } else {
-            maskExprs.push_back(rewriter.getAffineDimExpr(i));
-          }
-
-          if (queryTy.isDynamicDim(i)) {
-            maskDynDims.push_back(
-                tensor::DimOp::create(rewriter, loc, query, i));
-          }
+        for (int64_t i = 0; i < rank; ++i) {
+          bool broadcastDim = maskTy.getDimSize(i) != targetMaskShape[i];
+          maskExprs.push_back(broadcastDim ? rewriter.getAffineConstantExpr(0)
+                                           : rewriter.getAffineDimExpr(i));
+          if (targetMaskShape[i] == ShapedType::kDynamic)
+            maskDynDims.push_back(targetMaskDynDimValues[i]);
         }
-
-        maskExprs.push_back(rewriter.getAffineDimExpr(rank - 2));
-        maskExprs.push_back(rewriter.getAffineDimExpr(rank - 1));
-        maskShape.push_back(maskTy.getDimSize(rank - 2));
-        maskShape.push_back(maskTy.getDimSize(rank - 1));
-        if (maskTy.isDynamicDim(rank - 2))
-          maskDynDims.push_back(
-              tensor::DimOp::create(rewriter, loc, mask, rank - 2));
-        if (maskTy.isDynamicDim(rank - 1))
-          maskDynDims.push_back(
-              tensor::DimOp::create(rewriter, loc, mask, rank - 1));
 
         SmallVector<AffineMap> affineMaps = {
             AffineMap::get(/*dimCount=*/rank, /*symbolCount=*/0, maskExprs,
                            op.getContext()),
             rewriter.getMultiDimIdentityMap(rank)};
-        SmallVector<utils::IteratorType> findMaxIteratorTypes(
+        SmallVector<utils::IteratorType> iteratorTypes(
             rank, utils::IteratorType::parallel);
 
-        Value emptyMask = tensor::EmptyOp::create(
-            rewriter, loc, maskShape, maskTy.getElementType(), maskDynDims);
-        Value newMask =
-            linalg::GenericOp::create(
-                rewriter, loc, emptyMask.getType(), mask,
-                ValueRange({emptyMask}), affineMaps, findMaxIteratorTypes,
-                [&](OpBuilder &b, Location loc, ValueRange args) {
-                  linalg::YieldOp::create(b, loc, args[0]);
-                })
-                .getResult(0);
+        Value emptyMask =
+            tensor::EmptyOp::create(rewriter, loc, targetMaskShape,
+                                    maskTy.getElementType(), maskDynDims);
+        Value newMask = linalg::GenericOp::create(
+                            rewriter, loc, emptyMask.getType(), mask,
+                            ValueRange({emptyMask}), affineMaps, iteratorTypes,
+                            [&](OpBuilder &b, Location loc, ValueRange args) {
+                              linalg::YieldOp::create(b, loc, args[0]);
+                            })
+                            .getResult(0);
         mask = newMask;
       }
     }
@@ -2211,7 +2261,8 @@ public:
     {
       OpBuilder::InsertionGuard guard(rewriter);
       topkOp = createTMTensorTopkOp(rewriter, loc, topkInputs, topkOutputs,
-                                    topkElementTypes, dim, /*isMinK=*/true);
+                                    topkElementTypes, dim, /*isMinK=*/true,
+                                    isUnsigned);
     }
     // Topk op creation fails with invalid element types.
     if (failed(topkOp))
@@ -2565,8 +2616,15 @@ public:
     patterns.add<ConvertAtenKthvalueOp>(typeConverter, context,
                                         this->allowNonFinites);
 
+    wrapPatternsWithForwarding(patterns);
+
+    // Install a listener for attribute forwarding during conversion
+    auto listener = torch::Torch::createConversionForwardingListener();
+    ConversionConfig config;
+    config.listener = listener.get();
+
     if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(patterns))))
+                                      std::move(patterns), config)))
       return signalPassFailure();
   }
 };

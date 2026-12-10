@@ -962,6 +962,15 @@ def aten〇addmm〡shape(self: List[int], mat1: List[int], mat2: List[int], beta
     return upstream_shape_functions.addmm(self, mat1, mat2, beta, alpha)
 
 @check_shape_function([
+    Invocation(TensorOfShape(), TensorOfShape(5, 2, 9), TensorOfShape(5, 9, 7)),
+    Invocation(TensorOfShape(7), TensorOfShape(5, 2, 9), TensorOfShape(5, 9, 7)),
+    ErrorInvocation(TensorOfShape(1, 2, 7), TensorOfShape(5, 2, 9), TensorOfShape(5, 9, 7)),
+])
+def aten〇addbmm〡shape(self: List[int], batch1: List[int], batch2: List[int], beta: float = 1, alpha: float = 1) -> List[int]:
+    bmm_shape = upstream_shape_functions.bmm(batch1, batch2)
+    return upstream_shape_functions.expand(self, bmm_shape[1:])
+
+@check_shape_function([
     Invocation(TensorOfShape(2, 3, 4), TensorOfShape(2, 4, 5)), # Basic case.
     ErrorInvocation(TensorOfShape(2, 3, 7), TensorOfShape(2, 4, 5)), # mismatching contracting dimension.
     ErrorInvocation(TensorOfShape(7, 3, 4), TensorOfShape(2, 4, 5)), # mismatching batch dimension.
@@ -999,6 +1008,10 @@ def aten〇repeat_interleave〇self_int〡shape(self: List[int], repeats: int, d
     else:
         out = self[:dim] + [self[dim] * repeats] + self[dim + 1:]
         return out
+
+def aten〇repeat_interleave〇Tensor〡shape(repeats: List[int], output_size: Optional[int] = None) -> List[int]:
+    assert output_size is not None
+    return [output_size]
 
 
 @check_shape_function([
@@ -1553,6 +1566,23 @@ def aten〇new_empty_strided〡shape(self: List[int], size: List[int], stride: L
 ])
 def aten〇diag_embed〡shape(self: List[int], offset: int = 0, dim1: int = -2, dim2: int = -1) -> List[int]:
     return _diag_embed_shape_helper(self, offset, dim1, dim2)
+
+@check_shape_function([
+    Invocation(TensorOfShape(3), diagonal=0), # 1D input, no offset.
+    Invocation(TensorOfShape(3), diagonal=1), # 1D input, positive offset.
+    Invocation(TensorOfShape(3), diagonal=-1), # 1D input, negative offset.
+    Invocation(TensorOfShape(3, 4), diagonal=0), # 2D input, no offset.
+    Invocation(TensorOfShape(3, 4), diagonal=1), # 2D input, positive offset.
+    Invocation(TensorOfShape(3, 4), diagonal=-1), # 2D input, negative offset.
+    ErrorInvocation(TensorOfShape(2, 3, 4)), # Input must be 1D or 2D.
+])
+def aten〇diag〡shape(self: List[int], diagonal: int = 0) -> List[int]:
+    assert len(self) in (1, 2), "Input must be 1-d or 2-d"
+    if len(self) == 1:
+        n = self[0] + abs(diagonal)
+        return [n, n]
+    else:
+        return aten〇diagonal〡shape(self, offset=diagonal, dim1=0, dim2=1)
 
 @check_shape_function([
     Invocation(TensorOfShape(2, 3, 4)), # Basic case.
@@ -2201,8 +2231,11 @@ def aten〇narrow〇Tensor〡shape(self: List[int], dim: int, start: List[int], 
 def aten〇slice_scatter〡shape(self: List[int], src: List[int], dim: int = 0, start: Optional[int] = None, end: Optional[int] = None, step: int = 1) -> List[int]:
     return self
 
+@check_shape_function([
+    Invocation(TensorOfShape(1, 4), TensorOfShape(3, 4, dtype=torch.bool), TensorOfShape(12)),
+])
 def aten〇masked_scatter〡shape(self: List[int], mask: List[int], source: List[int]) -> List[int]:
-    return self
+    return upstream_shape_functions.broadcast(self, mask)
 
 def aten〇select〇int〡shape(self: List[int], dim: int, index: int) -> List[int]:
     return upstream_shape_functions.select(self, dim, index)
@@ -3260,17 +3293,17 @@ def aten〇instance_norm〡dtype(input_rank_dtype: Tuple[int, int], weight_rank_
     input_rank, input_dtype = input_rank_dtype
     return input_dtype
 
-@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=2, error_types={*all_integer_dtypes()}))
+@check_dtype_function(_check_tensors_with_the_same_dtype(tensor_shapes=[(2, 3), (2, 1)], error_types={*all_integer_dtypes()}))
 def aten〇_weight_norm_interface〡dtype(v_rank_dtype: Tuple[int, int], g_rank_dtype: Tuple[int, int], dim: int = 0) -> Tuple[int, int]:
     v_rank, v_dtype = v_rank_dtype
     g_rank, g_dtype = g_rank_dtype
     assert v_dtype == g_dtype
     assert not is_integer_dtype(g_dtype)
+    if g_dtype in [torch.bfloat16, torch.float16]:
+        return v_dtype, torch.float32
     if g_dtype == torch.complex128:
         return v_dtype, torch.float64
     elif g_dtype == torch.complex64:
-        return v_dtype, torch.float32
-    elif g_dtype == torch.bfloat16:
         return v_dtype, torch.float32
     return v_dtype, g_dtype
 
@@ -3453,9 +3486,10 @@ def aten〇cumsum〡dtype(self_rank_dtype: Tuple[int, int], dim: int, dtype: Opt
     return self_dtype
 
 @check_dtype_function(
-    _check_tensors_with_the_same_dtype(num_of_tensors=1, dim=0))
+    _check_tensors_with_the_same_dtype(num_of_tensors=1, dim=0, error_types={*all_integer_dtypes()}))
 def aten〇logcumsumexp〡dtype(self_rank_dtype: Tuple[int, int], dim: int) -> int:
     self_rank, self_dtype = self_rank_dtype
+    assert not is_integer_dtype(self_dtype)
     return self_dtype
 
 @check_dtype_function(
@@ -3590,9 +3624,9 @@ def aten〇hardswish〡dtype(self_rank_dtype: Tuple[int, int]) -> int:
 @check_dtype_function(_check_two_tensor_op(min_val=0.2, max_val=0.5))
 def aten〇hardtanh_backward〡dtype(grad_output_rank_dtype: Tuple[int, int], self_rank_dtype: Tuple[int, int], min_val: Union[int, float, complex], max_val: Union[int, float, complex]) -> int:
     grad_output_rank, grad_output_dtype = grad_output_rank_dtype
-    if is_integer_dtype(grad_output_dtype):
-        return torch.float32
-    return grad_output_dtype
+    self_rank, self_dtype = self_rank_dtype
+    ranks: List[Optional[int]] = [grad_output_rank, self_rank]
+    return promote_dtypes(ranks, [grad_output_dtype, self_dtype])
 
 @check_dtype_function(_check_two_tensor_op(beta=1.0, threshold=20.0))
 def aten〇softplus_backward〡dtype(grad_output_rank_dtype: Tuple[int, int], self_rank_dtype: Tuple[int, int], beta: Union[int, float, complex], threshold: Union[int, float, complex]) -> int:
@@ -3603,10 +3637,10 @@ def aten〇softplus_backward〡dtype(grad_output_rank_dtype: Tuple[int, int], se
     promoted_dtype = promote_dtypes(ranks, dtypes)
     return promoted_dtype
 
-@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={torch.uint8, torch.bool}))
+@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={torch.bool}))
 def aten〇hardtanh〡dtype(self_rank_dtype: Tuple[int, int], min_val: Union[int, float, complex] = -1, max_val: Union[int, float, complex] = 1) -> int:
     self_rank, self_dtype = self_rank_dtype
-    assert self_dtype not in [torch.uint8, torch.bool]
+    assert self_dtype != torch.bool
     return self_dtype
 
 _index_put_invocations = [
@@ -3617,7 +3651,7 @@ _index_put_invocations = [
     Invocation(TensorOfShape(3, dtype=dtype), [TensorOfShape(3, dtype=torch.int64)], TensorOfShape(3, dtype=torch.float32)) for dtype in _SORTED_TORCH_TYPES
 ] + [
     # index dtype
-    Invocation(TensorOfShape(3, dtype=torch.float32), [TensorOfShape(3, dtype=dtype)], TensorOfShape(3, dtype=torch.float32)) for dtype in _SORTED_TORCH_TYPES
+    Invocation(TensorOfShape(3, dtype=torch.float32), [TensorOfShape(3, dtype=dtype)], TensorOfShape(3, dtype=torch.float32)) for dtype in [torch.int64, torch.int32, torch.uint8, torch.bool]
 ]
 @check_dtype_function(_index_put_invocations)
 def aten〇index_put〇hacked_twin〡dtype(self_rank_dtype: Tuple[int, int], indices_rank_dtype: List[Tuple[int, int]], values_rank_dtype: Tuple[int, int], accumulate: bool = False) -> int:
@@ -3909,6 +3943,10 @@ def aten〇repeat_interleave〇self_int〡dtype(self_rank_dtype: Tuple[int, int]
     self_rank, self_dtype = self_rank_dtype
     return self_dtype
 
+def aten〇repeat_interleave〇Tensor〡dtype(repeats_rank_dtype: Tuple[int, int], output_size: Optional[int] = None) -> int:
+    repeats_rank, repeats_dtype = repeats_rank_dtype
+    return repeats_dtype
+
 @check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, dims=[1]))
 def aten〇tile〡dtype(self_rank_dtype: Tuple[int, int], dims: List[int]) -> int:
     self_rank, self_dtype = self_rank_dtype
@@ -4105,9 +4143,10 @@ def aten〇diagonal〡dtype(self_rank_dtype: Tuple[int, int], offset: int = 0, d
     self_rank, self_dtype = self_rank_dtype
     return self_dtype
 
-@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1))
+@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={*all_integer_dtypes()}))
 def aten〇uniform〡dtype(self_rank_dtype: Tuple[int, int], from_: float = 0., to: float = 1., generator: Any = None) -> int:
     self_rank, self_dtype = self_rank_dtype
+    assert not is_integer_dtype(self_dtype)
     return self_dtype
 
 def aten〇exponential〡dtype(self_rank_dtype: Tuple[int, int], lambd: float = 1., generator: Any = None) -> int:
@@ -4116,9 +4155,13 @@ def aten〇exponential〡dtype(self_rank_dtype: Tuple[int, int], lambd: float = 
 
 @check_dtype_function([Invocation([1]),
                        Invocation([1], dtype=torch.float16),
+                       ErrorInvocation([1], dtype=torch.int32),
                        Invocation([1], dtype=torch.complex64)])
 def aten〇rand〡dtype(size: List[int], dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> int:
-    return torch.float32 if dtype is None else dtype
+    if dtype is None:
+        return torch.float32
+    assert not is_integer_dtype(dtype)
+    return dtype
 
 @check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, size=[1]))
 def aten〇_unsafe_view〡dtype(self_rank_dtype: Tuple[int, int], size: List[int]) -> int:
@@ -4340,8 +4383,7 @@ def aten〇add〡dtype(a: Union[int, float, complex], b: Union[int, float, compl
     dtypes = [get_dtype_of_scalar(a), get_dtype_of_scalar(b)]
     return promote_dtypes(ranks, dtypes)
 
-@check_dtype_function(
-    _check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={torch.bfloat16}))
+@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1))
 def aten〇fft_fft〡dtype(self_rank_dtype: Tuple[int, int], n: Optional[int] = None, dim: int = -1, norm: Optional[str] = None) -> int:
     self_rank, self_dtype = self_rank_dtype
     if is_complex_dtype(self_dtype):
@@ -4349,6 +4391,8 @@ def aten〇fft_fft〡dtype(self_rank_dtype: Tuple[int, int], n: Optional[int] = 
     elif self_dtype == torch.float16:
         return torch.complex32
     elif self_dtype == torch.float32:
+        return torch.complex64
+    elif self_dtype == torch.bfloat16:
         return torch.complex64
     elif self_dtype == torch.float64:
         return torch.complex128
@@ -4358,12 +4402,14 @@ def aten〇fft_fft〡dtype(self_rank_dtype: Tuple[int, int], n: Optional[int] = 
         assert False, "Unsupported dtype"
 
 @check_dtype_function(
-    _check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={torch.complex32, torch.complex64, torch.complex128, torch.bfloat16}))
+    _check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={torch.complex32, torch.complex64, torch.complex128}))
 def aten〇fft_rfft〡dtype(self_rank_dtype: Tuple[int, int], n: Optional[int] = None, dim: int = -1, norm: Optional[str] = None) -> int:
     self_rank, self_dtype = self_rank_dtype
     if self_dtype == torch.float16:
         return torch.complex32
     elif self_dtype == torch.float32:
+        return torch.complex64
+    elif self_dtype == torch.bfloat16:
         return torch.complex64
     elif self_dtype == torch.float64:
         return torch.complex128
@@ -4436,8 +4482,7 @@ def aten〇stft〇center〡dtype(self_rank_dtype: Tuple[int, int], n_fft: int, h
 
     assert False, "Unsupported dtype"
 
-@check_dtype_function(
-    _check_tensors_with_the_same_dtype(num_of_tensors=1, error_types={torch.bfloat16}))
+@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1))
 def aten〇fft_ifft〡dtype(self_rank_dtype: Tuple[int, int], n: Optional[int] = None, dim: int = -1, norm: Optional[str] = None) -> int:
     self_rank, self_dtype = self_rank_dtype
     if is_complex_dtype(self_dtype):
@@ -4445,6 +4490,8 @@ def aten〇fft_ifft〡dtype(self_rank_dtype: Tuple[int, int], n: Optional[int] =
     elif self_dtype == torch.float16:
         return torch.complex32
     elif self_dtype == torch.float32:
+        return torch.complex64
+    elif self_dtype == torch.bfloat16:
         return torch.complex64
     elif self_dtype == torch.float64:
         return torch.complex128
@@ -5141,6 +5188,17 @@ def aten〇addmm〡dtype(self_rank_dtype: Tuple[int, int], mat1_rank_dtype: Tupl
     return promote_dtypes(ranks, dtypes)
 
 @check_dtype_function(
+    _check_tensors_with_the_same_dtype(tensor_shapes=[(1, 1), (1, 1, 1), (1, 1, 1)]))
+def aten〇addbmm〡dtype(self_rank_dtype: Tuple[int, int], batch1_rank_dtype: Tuple[int, int], batch2_rank_dtype: Tuple[int, int], beta: Union[int, float, complex] = 1, alpha: Union[int, float, complex] = 1) -> int:
+    self_rank, self_dtype = self_rank_dtype
+    batch1_rank, batch1_dtype = batch1_rank_dtype
+    batch2_rank, batch2_dtype = batch2_rank_dtype
+
+    ranks: List[Optional[int]] = [self_rank, batch1_rank, batch2_rank]
+    dtypes = [self_dtype, batch1_dtype, batch2_dtype]
+    return promote_dtypes(ranks, dtypes)
+
+@check_dtype_function(
     _check_tensors_with_the_same_dtype(tensor_shapes=[(1, 1), (1, 1), (1, 1)]))
 def aten〇lerp〇Tensor〡dtype(self_rank_dtype: Tuple[int, int], end_rank_dtype: Tuple[int, int], weight_rank_dtype: Tuple[int, int]) -> int:
     self_rank, self_dtype = self_rank_dtype
@@ -5498,12 +5556,11 @@ def aten〇native_batch_norm〡dtype(input_rank_dtype: Tuple[int, int], weight_r
 
 @check_dtype_function([Invocation(end=0, dtype=None), # No floats
                        Invocation(end=0.0, dtype=None), # One float
-                       ErrorInvocation(end=0, dtype=torch.complex64), # Dtype specified
+                       Invocation(end=0, dtype=torch.complex64), # Dtype specified
                        Invocation(end=0, dtype=torch.float16), # Dtype specified
                        Invocation(end=0, dtype=torch.int16)]) # Dtype specified
 def aten〇arange〡dtype(end: Union[int, float, complex], dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> int:
     if dtype is not None:
-        assert not is_complex_dtype(dtype)
         return dtype
     if is_float_dtype(get_dtype_of_scalar(end)):
         return torch.float32
@@ -5512,12 +5569,11 @@ def aten〇arange〡dtype(end: Union[int, float, complex], dtype: Optional[int] 
 @check_dtype_function([Invocation(start=0, end=10, dtype=None), # No floats
                        Invocation(start=0.0, end=10, dtype=None), # One float
                        Invocation(start=0, end=10.0, dtype=None), # One float
-                       ErrorInvocation(start=0, end=10, dtype=torch.complex64), # Dtype specified
+                       Invocation(start=0, end=10, dtype=torch.complex64), # Dtype specified
                        Invocation(start=0, end=10, dtype=torch.float16), # Dtype specified
                        Invocation(start=0, end=10, dtype=torch.int16)]) # Dtype specified
 def aten〇arange〇start〡dtype(start: Union[int, float, complex], end: Union[int, float, complex], dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> int:
     if dtype is not None:
-        assert not is_complex_dtype(dtype)
         return dtype
     if is_float_dtype(get_dtype_of_scalar(start)) or \
        is_float_dtype(get_dtype_of_scalar(end)):
@@ -5528,12 +5584,11 @@ def aten〇arange〇start〡dtype(start: Union[int, float, complex], end: Union[
                        Invocation(start=0.0, end=10, step=1, dtype=None), # One float
                        Invocation(start=0, end=10.0, step=1, dtype=None), # One float
                        Invocation(start=0, end=10, step=1.0, dtype=None), # One float
-                       ErrorInvocation(start=0, end=10, step=1, dtype=torch.complex64), # Dtype specified
+                       Invocation(start=0, end=10, step=1, dtype=torch.complex64), # Dtype specified
                        Invocation(start=0, end=10, step=1, dtype=torch.float16), # Dtype specified
                        Invocation(start=0, end=10, step=1, dtype=torch.int16)]) # Dtype specified
 def aten〇arange〇start_step〡dtype(start: Union[int, float, complex], end: Union[int, float, complex], step: Union[int, float, complex] = 1, dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None) -> int:
     if dtype is not None:
-        assert not is_complex_dtype(dtype)
         return dtype
     if is_float_dtype(get_dtype_of_scalar(start)) or \
        is_float_dtype(get_dtype_of_scalar(end)) or \
@@ -5952,6 +6007,11 @@ def aten〇diag_embed〡dtype(self_rank_dtype: Tuple[int, int], offset: int = 0,
     self_rank, self_dtype = self_rank_dtype
     return self_dtype
 
+@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1))
+def aten〇diag〡dtype(self_rank_dtype: Tuple[int, int], diagonal: int = 0) -> int:
+    self_rank, self_dtype = self_rank_dtype
+    return self_dtype
+
 def aten〇count_nonzero〡dtype(self_rank_dtype: Tuple[int, int], dim: Optional[int] = None) -> int:
     return torch.int64
 
@@ -5959,13 +6019,15 @@ def aten〇rot90〡dtype(self_rank_dtype: Tuple[int, int], k: int = 1, dims: Lis
     self_rank, self_dtype = self_rank_dtype
     return self_dtype
 
-@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1) +
+@check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, error_types=all_integer_dtypes()) +
                       _check_tensors_with_the_same_dtype(num_of_tensors=1, dtype=torch.float16) +
-                      _check_tensors_with_the_same_dtype(num_of_tensors=1, dtype=torch.int32) +
+                      _check_tensors_with_the_same_dtype(num_of_tensors=1, error_types=all_integer_dtypes() + all_float_dtypes() + all_complex_dtypes(), dtype=torch.int32) +
                       _check_tensors_with_the_same_dtype(num_of_tensors=1, dtype=torch.complex64))
 def aten〇rand_like〡dtype(self_rank_dtype: Tuple[int, int], dtype: Optional[int] = None, layout: Optional[int] = None, device: Optional[device] = None, pin_memory: Optional[bool] = None, memory_format: Optional[int] = None) -> int:
     self_rank, self_dtype = self_rank_dtype
-    return self_dtype if dtype is None else dtype
+    result_dtype = self_dtype if dtype is None else dtype
+    assert not is_integer_dtype(result_dtype)
+    return result_dtype
 
 @check_dtype_function(_check_tensors_with_the_same_dtype(num_of_tensors=1, error_types=all_integer_dtypes()) +
                       _check_tensors_with_the_same_dtype(num_of_tensors=1, dtype=torch.float16) +
@@ -6436,6 +6498,199 @@ def aten〇unfold〡dtype(self_rank_dtype: Tuple[int, int], dimension: int, size
     return self_dtype
 
 
+
+# ==============================================================================
+# PT2E quantization ops (quantized_decomposed namespace)
+# These ops appear in PT2E-exported graphs as first-class dialect ops.
+# They are NOT in the PyTorch JIT registry so must use @not_present_in_registry.
+# ==============================================================================
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_tensor〡shape(input: List[int], scale: float, zero_point: int, quant_min: int, quant_max: int, dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_tensor〡dtype(input_rank_dtype: Tuple[int, int], scale: float, zero_point: int, quant_min: int, quant_max: int, dtype: int) -> int:
+    # The output dtype is the storage dtype encoded by the `dtype` arg
+    # (e.g. torch.int8 = 1, torch.uint8 = 0).  Return it directly so that
+    # dtype-refinement propagates the storage element type.
+    return dtype
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_tensor〡shape(input: List[int], scale: float, zero_point: int, quant_min: int, quant_max: int, dtype: int, out_dtype: Optional[int]) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_tensor〡dtype(input_rank_dtype: Tuple[int, int], scale: float, zero_point: int, quant_min: int, quant_max: int, dtype: int, out_dtype: Optional[int]) -> int:
+    # If out_dtype is specified, use it; otherwise default to float32.
+    if out_dtype is not None:
+        return out_dtype
+    return torch.float32
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_tensor〇tensor〡shape(input: List[int], scale: List[int], zero_point: List[int], quant_min: int, quant_max: int, dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_tensor〇tensor〡dtype(input_rank_dtype: Tuple[int, int], scale_rank_dtype: Tuple[int, int], zero_point_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, dtype: int) -> int:
+    return dtype
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_tensor〇tensor2〡shape(input: List[int], scale: List[int], zero_point: List[int], quant_min: List[int], quant_max: List[int], dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_tensor〇tensor2〡dtype(input_rank_dtype: Tuple[int, int], scale_rank_dtype: Tuple[int, int], zero_point_rank_dtype: Tuple[int, int], quant_min_rank_dtype: Tuple[int, int], quant_max_rank_dtype: Tuple[int, int], dtype: int) -> int:
+    return dtype
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_tensor〇tensor〡shape(input: List[int], scale: List[int], zero_point: List[int], quant_min: int, quant_max: int, dtype: int, out_dtype: Optional[int]) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_tensor〇tensor〡dtype(input_rank_dtype: Tuple[int, int], scale_rank_dtype: Tuple[int, int], zero_point_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, dtype: int, out_dtype: Optional[int]) -> int:
+    if out_dtype is not None:
+        return out_dtype
+    return torch.float32
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_tensor〇tensor2〡shape(input: List[int], scale: List[int], zero_point: List[int], quant_min: List[int], quant_max: List[int], dtype: int, out_dtype: Optional[int]) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_tensor〇tensor2〡dtype(input_rank_dtype: Tuple[int, int], scale_rank_dtype: Tuple[int, int], zero_point_rank_dtype: Tuple[int, int], quant_min_rank_dtype: Tuple[int, int], quant_max_rank_dtype: Tuple[int, int], dtype: int, out_dtype: Optional[int]) -> int:
+    if out_dtype is not None:
+        return out_dtype
+    return torch.float32
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams〇tensor〡shape(input: List[int], quant_min: int, quant_max: int, eps: float, dtype: int) -> Tuple[List[int], List[int]]:
+    return [1], [1]
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams〇tensor〡dtype(input_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, eps: float, dtype: int) -> Tuple[int, int]:
+    return torch.float64, torch.int64
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams_symmetric〇tensor〡shape(input: List[int], quant_min: int, quant_max: int, eps: float, dtype: int) -> Tuple[List[int], List[int]]:
+    return [1], [1]
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams_symmetric〇tensor〡dtype(input_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, eps: float, dtype: int) -> Tuple[int, int]:
+    return torch.float64, torch.int64
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_channel〡shape(input: List[int], scales: List[int], zero_points: List[int], axis: int, quant_min: int, quant_max: int, dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_channel〡dtype(input_rank_dtype: Tuple[int, int], scales_rank_dtype: Tuple[int, int], zero_points_rank_dtype: Tuple[int, int], axis: int, quant_min: int, quant_max: int, dtype: int) -> int:
+    return dtype
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_channel〡shape(input: List[int], scales: List[int], zero_points: Optional[List[int]], axis: int, quant_min: int, quant_max: int, dtype: int, out_dtype: Optional[int]) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_channel〡dtype(input_rank_dtype: Tuple[int, int], scales_rank_dtype: Tuple[int, int], zero_points_rank_dtype: Optional[Tuple[int, int]], axis: int, quant_min: int, quant_max: int, dtype: int, out_dtype: Optional[int]) -> int:
+    if out_dtype is not None:
+        return out_dtype
+    return torch.float32
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_channel_group〡shape(input: List[int], scales: List[int], zero_points: List[int], quant_min: int, quant_max: int, dtype: int, group_size: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_channel_group〡dtype(input_rank_dtype: Tuple[int, int], scales_rank_dtype: Tuple[int, int], zero_points_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, dtype: int, group_size: int) -> int:
+    return dtype
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_channel_group〡shape(input: List[int], scales: List[int], zero_points: Optional[List[int]], quant_min: int, quant_max: int, dtype: int, group_size: int, output_dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_channel_group〡dtype(input_rank_dtype: Tuple[int, int], scales_rank_dtype: Tuple[int, int], zero_points_rank_dtype: Optional[Tuple[int, int]], quant_min: int, quant_max: int, dtype: int, group_size: int, output_dtype: int) -> int:
+    return output_dtype
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_token〡shape(input: List[int], scales: List[int], zero_points: List[int], quant_min: int, quant_max: int, dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇quantize_per_token〡dtype(input_rank_dtype: Tuple[int, int], scales_rank_dtype: Tuple[int, int], zero_points_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, dtype: int) -> int:
+    return dtype
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_token〡shape(input: List[int], scales: List[int], zero_points: List[int], quant_min: int, quant_max: int, dtype: int, output_dtype: int) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def quantized_decomposed〇dequantize_per_token〡dtype(input_rank_dtype: Tuple[int, int], scales_rank_dtype: Tuple[int, int], zero_points_rank_dtype: Tuple[int, int], quant_min: int, quant_max: int, dtype: int, output_dtype: int) -> int:
+    return output_dtype
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams_per_token_asymmetric〡shape(input: List[int], dtype: int) -> Tuple[List[int], List[int]]:
+    token_shape = list(input[:-1]) + [1]
+    return token_shape, token_shape
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams_per_token_asymmetric〡dtype(input_rank_dtype: Tuple[int, int], dtype: int) -> Tuple[int, int]:
+    return torch.float64, torch.int64
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams_per_token〡shape(input: List[int], dtype: int) -> Tuple[List[int], List[int]]:
+    token_shape = list(input[:-1]) + [1]
+    return token_shape, token_shape
+
+@not_present_in_registry
+def quantized_decomposed〇choose_qparams_per_token〡dtype(input_rank_dtype: Tuple[int, int], dtype: int) -> Tuple[int, int]:
+    return torch.float64, torch.int64
+
+# ==============================================================================
+# torchao quantization ops (torchao namespace)
+# ==============================================================================
+
+@not_present_in_registry
+def torchao〇quantize_affine〡shape(input: List[int], block_size: List[int], scale: List[int], zero_point: Optional[List[int]], output_dtype: int, quant_min: Optional[float] = None, quant_max: Optional[float] = None) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def torchao〇quantize_affine〡dtype(input_rank_dtype: Tuple[int, int], block_size: List[int], scale_rank_dtype: Tuple[int, int], zero_point_rank_dtype: Optional[Tuple[int, int]], output_dtype: int, quant_min: Optional[Union[int, float, complex]] = None, quant_max: Optional[Union[int, float, complex]] = None) -> int:
+    return output_dtype
+
+@not_present_in_registry
+def torchao〇dequantize_affine〡shape(input: List[int], block_size: List[int], scale: List[int], zero_point: Optional[List[int]], input_dtype: int, quant_min: Optional[float] = None, quant_max: Optional[float] = None, output_dtype: int = 6) -> List[int]:
+    return upstream_shape_functions.unary(input)
+
+@not_present_in_registry
+def torchao〇dequantize_affine〡dtype(input_rank_dtype: Tuple[int, int], block_size: List[int], scale_rank_dtype: Tuple[int, int], zero_point_rank_dtype: Optional[Tuple[int, int]], input_dtype: int, quant_min: Optional[Union[int, float, complex]] = None, quant_max: Optional[Union[int, float, complex]] = None, output_dtype: int = 6) -> int:
+    return output_dtype
+
+@not_present_in_registry
+def torchao〇choose_qparams_affine〡shape(input: List[int], mapping_type: str, block_size: List[int], target_dtype: int, quant_min: Optional[float] = None, quant_max: Optional[float] = None, eps: Optional[float] = None, scale_dtype: Optional[int] = None, zero_point_dtype: Optional[int] = None, keepdim: bool = False) -> Tuple[List[int], List[int]]:
+    assert len(block_size) == len(input)
+    shape: List[int] = []
+    reduces = False
+    for i in range(len(input)):
+        if block_size[i] > 1:
+            reduces = True
+        if keepdim or block_size[i] == 1 or block_size[i] != input[i]:
+            shape.append(input[i] // block_size[i])
+    # Without any reduced dimension, torchao reduces over all of them.
+    if not keepdim and not reduces:
+        shape = []
+    return shape, shape
+
+@not_present_in_registry
+def torchao〇choose_qparams_affine〡dtype(input_rank_dtype: Tuple[int, int], mapping_type: str, block_size: List[int], target_dtype: int, quant_min: Optional[Union[int, float, complex]] = None, quant_max: Optional[Union[int, float, complex]] = None, eps: Optional[float] = None, scale_dtype: Optional[int] = None, zero_point_dtype: Optional[int] = None, keepdim: bool = False) -> Tuple[int, int]:
+    _, input_dtype = input_rank_dtype
+    result_scale_dtype = input_dtype if scale_dtype is None else scale_dtype
+    if zero_point_dtype is None:
+        result_zero_point_dtype = torch.int32 if mapping_type == "ASYMMETRIC" else input_dtype
+    else:
+        result_zero_point_dtype = zero_point_dtype
+    return result_scale_dtype, result_zero_point_dtype
 
 # ==============================================================================
 # Main

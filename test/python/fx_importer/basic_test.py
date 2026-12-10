@@ -65,6 +65,33 @@ def test_import_frozen_exported_program():
 
 
 @run
+# CHECK-LABEL: test_import_frozen_exported_program_with_non_persistent_buffer
+# CHECK:     func.func @main(%[[ARG0:[a-zA-Z0-9]+]]: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[3,4],f32>
+# CHECK:     %[[b:.+]] = torch.vtensor.literal(dense_resource<torch_tensor_3_1_torch.float32> : tensor<3x1xf32>)
+# CHECK:     %[[mul:.+]] = torch.aten.mul.Tensor %[[ARG0]], %[[b]]
+# CHECK:     %[[c:.+]] = torch.vtensor.literal(dense_resource<torch_tensor_3_1_torch.float32_1> : tensor<3x1xf32>)
+# CHECK:     %[[add:.+]] = torch.aten.add.Tensor %[[mul]], %[[c]]
+# CHECK:     return %[[add]]
+# CHECK:     dialect_resources:
+# CHECK-DAG: torch_tensor_3_1_torch.float32: "0x04000000000000400000004000000040"
+# CHECK-DAG: torch_tensor_3_1_torch.float32_1: "0x04000000000040400000404000004040"
+def test_import_frozen_exported_program_with_non_persistent_buffer():
+    # Non-persistent buffers are in the constants of the program, not in its
+    # state_dict.
+    class Basic(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("b", torch.full((3, 1), 2.0), persistent=False)
+            self.register_buffer("c", torch.full((3, 1), 3.0))
+
+        def forward(self, x):
+            return x * self.b + self.c
+
+    m = fx.export_and_import(Basic(), torch.randn(3, 4))
+    print(m)
+
+
+@run
 # CHECK-LABEL: test_import_frozen_exported_program_with_func_name
 # CHECK:     func.func @test_net(%[[ARG0:[a-zA-Z0-9]+]]: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[3,4],f32>
 def test_import_frozen_exported_program_with_func_name():
@@ -213,7 +240,8 @@ def test_stateless_fx_import():
 
 @run
 # CHECK-LABEL: test_full
-# CHECK:    %2 = torch.aten.fill.Scalar %1, %int0 : !torch.vtensor<[],i1>, !torch.int -> !torch.vtensor<[],i1>
+# CHECK:    %[[LIT:.*]] = torch.vtensor.literal(dense<false> : tensor<i1>) : !torch.vtensor<[],i1>
+# CHECK:    return %[[LIT]] : !torch.vtensor<[],i1>
 def test_full():
     class Basic(nn.Module):
         def __init__(self):
@@ -236,6 +264,40 @@ def test_full():
         "torch-simplification-pipeline",
     )
     print(m)
+
+
+@run
+# CHECK-LABEL: test_uint32_tensor_literal
+# CHECK: func.func @uint32_tensor_literal() -> !torch.vtensor<[2],ui32>
+# CHECK: torch.vtensor.literal
+# CHECK-SAME: tensor<2xui32>
+# CHECK-SAME: !torch.vtensor<[2],ui32>
+def test_uint32_tensor_literal():
+    class Module(torch.nn.Module):
+        def forward(self):
+            return torch.tensor([1, 2], dtype=torch.uint32)
+
+    module = fx.export_and_import(Module(), func_name="uint32_tensor_literal")
+    print(module)
+
+
+@run
+# CHECK-LABEL: test_view_uint32
+# CHECK: func.func @view_uint32(%[[ARG:.+]]: !torch.vtensor<[8],f32>)
+# CHECK-SAME: -> !torch.vtensor<[8],ui32>
+# CHECK: %[[DTYPE:.+]] = torch.constant.int 28
+# CHECK: torch.aten.view.dtype %[[ARG]], %[[DTYPE]]
+# CHECK-SAME: !torch.vtensor<[8],f32>, !torch.int
+# CHECK-SAME: -> !torch.vtensor<[8],ui32>
+def test_view_uint32():
+    class Module(torch.nn.Module):
+        def forward(self, value):
+            return value.view(torch.uint32)
+
+    module = fx.export_and_import(
+        Module(), torch.ones(8, dtype=torch.float32), func_name="view_uint32"
+    )
+    print(module)
 
 
 @run
@@ -289,7 +351,7 @@ def test_while_loop_two_returns():
 # CHECK: func.func private @sdpa_score0(%arg0: !torch.vtensor<[],f32>, %arg1: !torch.vtensor<[],si32>, %arg2: !torch.vtensor<[],si32>, %arg3: !torch.vtensor<[],si32>, %arg4: !torch.vtensor<[],si32>) -> !torch.vtensor<[],f32>
 # CHECK: torch.aten.tanh
 # CHECK: func.func private @sdpa_mask0(%arg0: !torch.vtensor<[],si32>, %arg1: !torch.vtensor<[],si32>, %arg2: !torch.vtensor<[],si32>, %arg3: !torch.vtensor<[],si32>) -> !torch.vtensor<[],i1>
-# CHECK: torch.aten.new_ones
+# CHECK: torch.aten.full_like
 # Then check the main function.
 # CHECK: func.func @test_flex_attention(%arg0: !torch.vtensor<[4,8,1024,64],f32>, %arg1: !torch.vtensor<[4,8,1024,64],f32>, %arg2: !torch.vtensor<[4,8,1024,64],f32>)
 # CHECK-SAME: -> !torch.vtensor<[4,8,1024,64],f32>
@@ -371,7 +433,7 @@ def test_flex_attention():
 # CHECK: torch.aten.tanh
 # Note how the mask function is automatically generated and not provided.
 # CHECK: func.func private @sdpa_mask0(%arg0: !torch.vtensor<[],si32>, %arg1: !torch.vtensor<[],si32>, %arg2: !torch.vtensor<[],si32>, %arg3: !torch.vtensor<[],si32>) -> !torch.vtensor<[],i1>
-# CHECK: torch.aten.new_ones
+# CHECK: torch.aten.full_like
 # Then check the main function.
 # CHECK: func.func @test_flex_attention(%arg0: !torch.vtensor<[4,8,1024,64],f32>, %arg1: !torch.vtensor<[4,8,1024,64],f32>, %arg2: !torch.vtensor<[4,8,1024,64],f32>)
 # CHECK-SAME: -> !torch.vtensor<[4,8,1024,64],f32>
@@ -460,3 +522,29 @@ def test_stack_trace():
     m = fx.export_and_import(Basic(), x, y, func_name="test_stack_trace")
     mlir_asm = m.operation.get_asm(enable_debug_info=True)
     print(mlir_asm)
+
+
+@run
+# Asserting a single input argument here, since the frozen program should have
+# its BatchNorm buffers lifted from function arguments to inlined constants.
+# 2 BatchNorm layers × 4 float tensors each: weight, bias, running_mean,
+# running_var. This gives 8 expected function arguments.
+# CHECK-LABEL: test_import_frozen_exported_program_with_multiple_buffers
+# CHECK: func.func @main(%[[ARG0:[a-zA-Z0-9]+]]: !torch.vtensor<[2,10,20,20],f32>)
+# CHECK-COUNT-8: = torch.vtensor.literal(dense_resource<{{.*}}> : tensor<10xf32>)
+def test_import_frozen_exported_program_with_multiple_buffers():
+    class DoubleBatchNorm(nn.Module):
+        def __init__(self, num_features):
+            super().__init__()
+            self.bn1 = nn.BatchNorm2d(num_features)
+            self.bn2 = nn.BatchNorm2d(num_features)
+
+        def forward(self, x):
+            x = self.bn1(x)
+            x = self.bn2(x)
+            return x
+
+    model = DoubleBatchNorm(10)
+    model.eval()
+    m = fx.export_and_import(model, torch.randn(2, 10, 20, 20))
+    print(m)

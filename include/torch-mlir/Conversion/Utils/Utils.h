@@ -103,6 +103,18 @@ Value convertScalarToDtype(OpBuilder &b, Location loc, Value scalar, Type dtype,
                            std::optional<Type> dstOriginalDtype = std::nullopt,
                            std::optional<Value> originalScalar = std::nullopt);
 
+// Materialize a dialect scalar using the type converter, then convert the
+// resulting builtin scalar to the requested builtin dtype.
+Value materializeScalarToDtype(OpBuilder &b, Location loc,
+                               const TypeConverter *converter, Value scalar,
+                               Type dtype, Type srcOriginalDtype = {});
+
+/// Returns `lhs % rhs` like `torch.remainder`: a non-zero result takes the
+/// sign of `rhs`. Both operands must have the same float or integer type.
+/// `isUnsigned` selects unsigned integer semantics for signless integers.
+Value createRemainder(OpBuilder &b, Location loc, Value lhs, Value rhs,
+                      bool isUnsigned = false);
+
 Value toPositiveValidDim(ConversionPatternRewriter &rewriter, Location loc,
                          Value torchOptionalInt, Value builtinInt,
                          Value defaultValue, Value dimSize);
@@ -122,8 +134,55 @@ void getZeroPoint(Value value, Value &zeropoint);
 LogicalResult getQuantizationParams(Value value, Value &zeropoint, Value &scale,
                                     int64_t &axis);
 
+// Constant per-tensor quantization parameters extracted from the scalar
+// operands of a PT2E quantized_decomposed.{quantize,dequantize}_per_tensor op.
+struct PerTensorQParams {
+  double scale;
+  int64_t zeroPoint;
+  int64_t quantMin;
+  int64_t quantMax;
+};
+
+// Extracts constant per-tensor quantization params from the given Torch scalar
+// operands (the original `!torch.float` / `!torch.int` values, not adaptor
+// values) via matchPattern. Emits a clean notifyMatchFailure and returns
+// failure() if any required operand is not a compile-time constant.
+//
+// - requireNonZeroScale: reject scale == 0 (quantize divides by scale; a zero
+//   scale would emit inf/wrong output). Dequantize multiplies by scale, so a
+//   zero scale is harmless there and this can be false.
+// - requireClampRange: also require quant_min / quant_max to be constants.
+//   Quantize needs them for the output clamp; dequantize does not use them
+//   (its math is (x - zp) * scale), so this can be false to avoid rejecting
+//   otherwise-legalizable ops with dynamic quant_min / quant_max.
+LogicalResult
+getConstantPerTensorQParams(PatternRewriter &rewriter, Operation *op,
+                            Value scale, Value zeroPoint, Value quantMin,
+                            Value quantMax, bool requireNonZeroScale,
+                            bool requireClampRange, PerTensorQParams &qparams);
+
 APFloat getFloatInf(mlir::FloatType fpType, bool negative,
                     bool allowNonFinites);
+
+// Forwards the per-result `mlir.user` annotations of `from` onto the values in
+// `replacement` that replace each of its results. For result `i`, the
+// dictionary `from.mlir.user[i]` is merged into the `mlir.user` attribute of
+// whatever produces `replacement[i]` (after looking through `tensor.cast` and
+// single-input `unrealized_conversion_cast`): slot `j` of the defining op's
+// `mlir.user` array if it is op result `j`, or the function argument's
+// `mlir.user` dictionary if it is an entry-block argument. Keys already present
+// on the target take precedence. Null replacement values are skipped.
+//
+// Passes that replace ops without going through a pattern driver can call this
+// directly; pattern-based passes should prefer `wrapPatternsWithForwarding` and
+// `createConversionForwardingListener`.
+void forwardUserAttrs(Operation *from, ValueRange replacement);
+
+void wrapPatternsWithForwarding(RewritePatternSet &patterns);
+
+// Creates a listener for attribute forwarding during conversions.
+// This should be installed before calling applyPartialConversion.
+std::unique_ptr<RewriterBase::Listener> createConversionForwardingListener();
 
 } // namespace Torch
 } // namespace torch

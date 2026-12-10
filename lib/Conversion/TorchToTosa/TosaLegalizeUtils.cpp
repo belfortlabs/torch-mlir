@@ -260,6 +260,41 @@ std::optional<Value> getConstTensor<float>(PatternRewriter &rewriter,
   return const_op.getResult();
 }
 
+template <typename T>
+std::optional<Value>
+getSplatConstTensor(PatternRewriter &rewriter, Operation *op, T value,
+                    ArrayRef<int64_t> shape, std::optional<Type> dtype) {
+  auto width = sizeof(T) * 8;
+  if constexpr (std::is_same_v<T, bool>)
+    width = 1;
+
+  auto constType = RankedTensorType::get(shape, rewriter.getIntegerType(width));
+  auto constAttr = DenseElementsAttr::get(constType, value);
+  Value constTensor =
+      tosa::ConstOp::create(rewriter, op->getLoc(), constType, constAttr);
+
+  if (dtype)
+    return tosa::tosaCastTensorToType(rewriter, constTensor,
+                                      RankedTensorType::get(shape, *dtype));
+  return constTensor;
+}
+
+template <>
+std::optional<Value> getSplatConstTensor<float>(PatternRewriter &rewriter,
+                                                Operation *op, float value,
+                                                ArrayRef<int64_t> shape,
+                                                std::optional<Type> dtype) {
+  auto constType = RankedTensorType::get(shape, rewriter.getF32Type());
+  auto constAttr = DenseElementsAttr::get(constType, value);
+  Value constTensor =
+      tosa::ConstOp::create(rewriter, op->getLoc(), constType, constAttr);
+
+  if (dtype)
+    return tosa::tosaCastTensorToType(rewriter, constTensor,
+                                      RankedTensorType::get(shape, *dtype));
+  return constTensor;
+}
+
 // Valid TOSA casting pairs according to TOSA spec:
 // https://www.mlplatform.org/tosa/tosa_spec.html#_cast
 // Note: currently TOSA doesn't support casting to and from I64 and F64
@@ -331,7 +366,9 @@ std::optional<Value> getConstTensor<float>(PatternRewriter &rewriter,
 // Default function to create tosa.cast op. This should be called instead of
 // directly calling rewriter.create<tosa::CastOp>.
 std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
-                                          TensorType destType) {
+                                          TensorType destType,
+                                          bool inputUnsigned,
+                                          bool outputUnsigned) {
   Operation *op = src.getDefiningOp();
   TensorType srcType = dyn_cast<TensorType>(src.getType());
   Type srcElemTy = srcType.getElementType();
@@ -375,6 +412,18 @@ std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
   if (srcElemTy == destElemTy)
     return src;
 
+  // tosa.cast from float saturates to the signed range of the integer type.
+  // For an unsigned destination narrower than i32, convert to i32 first; the
+  // narrowing cast from i32 keeps the low bits.
+  if (outputUnsigned && isa<FloatType>(srcElemTy) && destElemTy.isInteger() &&
+      !destElemTy.isInteger(1) && destElemTy.getIntOrFloatBitWidth() < 32) {
+    std::optional<Value> wide = tosaCastTensorToType(
+        rewriter, src, srcType.clone(rewriter.getIntegerType(32)));
+    if (!wide)
+      return std::nullopt;
+    return tosaCastTensorToType(rewriter, *wide, destType);
+  }
+
   if (llvm::isa<FloatType>(srcElemTy) && destElemTy.isInteger() &&
       !destElemTy.isInteger(1)) {
     // For float->int conversion, tosa.cast performs round-to-nearest.
@@ -399,7 +448,15 @@ std::optional<Value> tosaCastTensorToType(PatternRewriter &rewriter, Value src,
   }
 
   TensorType castedSrcType = srcType.clone(destElemTy);
-  return tosa::CastOp::create(rewriter, op->getLoc(), castedSrcType, src);
+  auto castOp =
+      tosa::CastOp::create(rewriter, op->getLoc(), castedSrcType, src);
+  // Narrowing integer casts keep the low bits, so signedness only matters
+  // when the cast widens the integer or converts it to float.
+  if (inputUnsigned && srcElemTy.isInteger() && !srcElemTy.isInteger(1) &&
+      (isa<FloatType>(destElemTy) ||
+       destElemTy.getIntOrFloatBitWidth() > srcElemTy.getIntOrFloatBitWidth()))
+    castOp.setInputUnsigned(true);
+  return castOp.getResult();
 }
 
 Value legalizeArgMaxInputType(PatternRewriter &rewriter, Operation *op,
@@ -458,6 +515,29 @@ getConstTensor<int32_t>(PatternRewriter &, Operation *, ArrayRef<int32_t> vec,
 template std::optional<Value>
 getConstTensor<int64_t>(PatternRewriter &, Operation *, ArrayRef<int64_t> vec,
                         ArrayRef<int64_t> shape, std::optional<Type> dtype);
+
+template std::optional<Value>
+getSplatConstTensor<bool>(PatternRewriter &, Operation *, bool value,
+                          ArrayRef<int64_t> shape, std::optional<Type> dtype);
+
+template std::optional<Value>
+getSplatConstTensor<int8_t>(PatternRewriter &, Operation *, int8_t value,
+                            ArrayRef<int64_t> shape, std::optional<Type> dtype);
+
+template std::optional<Value>
+getSplatConstTensor<int16_t>(PatternRewriter &, Operation *, int16_t value,
+                             ArrayRef<int64_t> shape,
+                             std::optional<Type> dtype);
+
+template std::optional<Value>
+getSplatConstTensor<int32_t>(PatternRewriter &, Operation *, int32_t value,
+                             ArrayRef<int64_t> shape,
+                             std::optional<Type> dtype);
+
+template std::optional<Value>
+getSplatConstTensor<int64_t>(PatternRewriter &, Operation *, int64_t value,
+                             ArrayRef<int64_t> shape,
+                             std::optional<Type> dtype);
 
 LogicalResult getAvgPool2dAccType(PatternRewriter &rewriter, Value input,
                                   TypeAttr &accType) {
@@ -560,14 +640,10 @@ FailureOr<Value> getConvBiasForNoneType(Operation *op,
 
   int32_t oc = static_cast<int32_t>(numOutputChannels);
 
-  if (biasElemTy.isInteger()) {
-    SmallVector<int32_t> zeroVec(oc, 0);
-    return tosa::getConstTensor<int32_t>(rewriter, op, zeroVec, {oc}).value();
-  } else {
-    SmallVector<float> zeroVec(oc, 0);
-    return tosa::getConstTensor<float>(rewriter, op, zeroVec, {oc}, biasElemTy)
-        .value();
-  }
+  if (biasElemTy.isInteger())
+    return tosa::getSplatConstTensor<int32_t>(rewriter, op, 0, {oc}).value();
+  return tosa::getSplatConstTensor<float>(rewriter, op, 0.0f, {oc}, biasElemTy)
+      .value();
 }
 
 Value emitExplicitZeroPadNHWC(Location loc, PatternRewriter &rewriter,
@@ -678,6 +754,11 @@ void computeResizeParams(int inputSize, int outputSize, bool alignCorners,
   } else if (mode == tosa::ResizeMode::NEAREST_NEIGHBOR && alignCorners) {
     // If nearest neighbors we need to guarantee we round up.
     offset = scaleN / 2;
+  } else if (mode == tosa::ResizeMode::NEAREST_NEIGHBOR) {
+    // PyTorch "nearest" uses src = floor(dst * scaleD / scaleN), while TOSA
+    // rounds the source coordinate half up. Shifting by half a step turns the
+    // rounding into a floor. scaleN is even, so the shift is exact.
+    offset = -scaleN / 2;
   }
 
   // We can compute this directly based on previous values.

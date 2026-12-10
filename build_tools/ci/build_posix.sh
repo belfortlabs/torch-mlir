@@ -27,7 +27,8 @@ export CMAKE_TOOLCHAIN_FILE="$this_dir/linux_default_toolchain.cmake"
 export CC=clang
 export CXX=clang++
 export CCACHE_DIR="${cache_dir}/ccache"
-export CCACHE_MAXSIZE="350M"
+export CCACHE_MAXSIZE="700M"
+export CCACHE_SLOPPINESS="pch_defines,time_macros"
 export CMAKE_C_COMPILER_LAUNCHER=ccache
 export CMAKE_CXX_COMPILER_LAUNCHER=ccache
 
@@ -56,7 +57,7 @@ cmake -S "$repo_root/externals/llvm-project/llvm" -B "$build_dir" \
 echo "::endgroup::"
 
 echo "::group::Build"
-cmake --build "$build_dir" --target tools/torch-mlir/all -- -k 0
+cmake --build "$build_dir" --target tools/torch-mlir/all mlir_c_runner_utils -- -k 0
 echo "::endgroup::"
 
 echo "::group::Unit tests"
