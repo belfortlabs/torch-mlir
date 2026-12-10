@@ -16,7 +16,7 @@ func.func @sdpa_scale_none(%query: !torch.vtensor<[1,4,8,64],f32>, %key: !torch.
 
 // Test scale = 1/sqrt(64) = 0.125 which is the default PyTorch scale for headDim=64
 // CHECK-LABEL: @sdpa_scale_rsqrt_head_dim
-// CHECK: tm_tensor.attention {scale = {{(1\.250000e-01|0\.125)}} : f64}
+// CHECK: tm_tensor.attention <scale = {{(1\.250000e-01|0\.125)}}>
 func.func @sdpa_scale_rsqrt_head_dim(%query: !torch.vtensor<[1,4,8,64],f32>, %key: !torch.vtensor<[1,4,8,64],f32>, %value: !torch.vtensor<[1,4,8,64],f32>) -> !torch.vtensor<[1,4,8,64],f32> {
   %float0 = torch.constant.float 0.000000e+00
   // 1/sqrt(64) = 1/8 = 0.125
@@ -31,7 +31,7 @@ func.func @sdpa_scale_rsqrt_head_dim(%query: !torch.vtensor<[1,4,8,64],f32>, %ke
 
 // Test scale = 1/sqrt(128) ≈ 0.0883883 for headDim=128
 // CHECK-LABEL: @sdpa_scale_rsqrt_head_dim_128
-// CHECK: tm_tensor.attention {scale = 0.0883883{{[0-9]*}} : f64}
+// CHECK: tm_tensor.attention <scale = 0.0883883{{[0-9]*}}>
 func.func @sdpa_scale_rsqrt_head_dim_128(%query: !torch.vtensor<[1,4,8,128],f32>, %key: !torch.vtensor<[1,4,8,128],f32>, %value: !torch.vtensor<[1,4,8,128],f32>) -> !torch.vtensor<[1,4,8,128],f32> {
   %float0 = torch.constant.float 0.000000e+00
   // 1/sqrt(128) ≈ 0.0883883476483184
@@ -85,7 +85,7 @@ func.func @sdpa_gqa_independent_kv_heads(%query: !torch.vtensor<[1,8,10,64],f32>
 
 // Test that a constant scale with dynamic head dimension is propagated.
 // CHECK-LABEL: @sdpa_scale_dynamic_head_dim
-// CHECK: tm_tensor.attention {scale = {{(1\.250000e-01|0\.125)}} : f64}
+// CHECK: tm_tensor.attention <scale = {{(1\.250000e-01|0\.125)}}>
 func.func @sdpa_scale_dynamic_head_dim(%query: !torch.vtensor<[1,4,8,?],f32>, %key: !torch.vtensor<[1,4,8,?],f32>, %value: !torch.vtensor<[1,4,8,?],f32>) -> !torch.vtensor<[1,4,8,?],f32> {
   %float0 = torch.constant.float 0.000000e+00
   %scale = torch.constant.float 1.250000e-01
@@ -97,8 +97,71 @@ func.func @sdpa_scale_dynamic_head_dim(%query: !torch.vtensor<[1,4,8,?],f32>, %k
 
 // -----
 
+// CHECK: #map = affine_map<(d0, d1, d2) -> (0, d1, d2)>
+// CHECK: #map1 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+// CHECK-LABEL: @sdpa_bool_mask_key_seq_dynamic
+// CHECK: %[[MASK_IN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[1,1,?],i1> -> tensor<1x1x?xi1>
+// CHECK: %[[KEY:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[16,?,128],f16> -> tensor<16x?x128xf16>
+// CHECK: %[[C1:.*]] = arith.constant 1 : index
+// CHECK: %[[KEY_SEQ:.*]] = tensor.dim %[[KEY]], %[[C1]] : tensor<16x?x128xf16>
+// CHECK: %[[EMPTY_MASK:.*]] = tensor.empty(%[[KEY_SEQ]]) : tensor<16x1x?xi1>
+// CHECK: %[[BCAST_MASK:.*]] = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "parallel"]} ins(%[[MASK_IN]] : tensor<1x1x?xi1>) outs(%[[EMPTY_MASK]] : tensor<16x1x?xi1>)
+// CHECK: tm_tensor.attention ins(%{{.*}}, %{{.*}}, %{{.*}}, %[[BCAST_MASK]] : tensor<16x1x128xf16>, tensor<16x?x128xf16>, tensor<16x?x128xf16>, tensor<16x1x?xi1>)
+func.func @sdpa_bool_mask_key_seq_dynamic(%query: !torch.vtensor<[16,1,128],f16>, %key: !torch.vtensor<[16,?,128],f16>, %value: !torch.vtensor<[16,?,128],f16>, %mask: !torch.vtensor<[1,1,?],i1>) -> !torch.vtensor<[16,1,128],f16> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[16,1,128],f16>, !torch.vtensor<[16,?,128],f16>, !torch.vtensor<[16,?,128],f16>, !torch.vtensor<[1,1,?],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[16,1,128],f16>
+  return %0 : !torch.vtensor<[16,1,128],f16>
+}
+
+// -----
+
+// CHECK: #map = affine_map<(d0, d1, d2) -> (0, d1, d2)>
+// CHECK: #map1 = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+// CHECK-LABEL: @sdpa_bool_mask_both_seq_dynamic
+// CHECK: %[[MASK_IN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[1,?,?],i1> -> tensor<1x?x?xi1>
+// CHECK: %[[KEY:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[16,?,128],f16> -> tensor<16x?x128xf16>
+// CHECK: %[[QUERY:.*]] = torch_c.to_builtin_tensor %arg0 : !torch.vtensor<[16,?,128],f16> -> tensor<16x?x128xf16>
+// CHECK: %[[C1_A:.*]] = arith.constant 1 : index
+// CHECK: %[[QSEQ:.*]] = tensor.dim %[[QUERY]], %[[C1_A]] : tensor<16x?x128xf16>
+// CHECK: %[[C1_B:.*]] = arith.constant 1 : index
+// CHECK: %[[KSEQ:.*]] = tensor.dim %[[KEY]], %[[C1_B]] : tensor<16x?x128xf16>
+// CHECK: %[[EMPTY_MASK:.*]] = tensor.empty(%[[QSEQ]], %[[KSEQ]]) : tensor<16x?x?xi1>
+// CHECK: %[[BCAST_MASK:.*]] = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "parallel"]} ins(%[[MASK_IN]] : tensor<1x?x?xi1>) outs(%[[EMPTY_MASK]] : tensor<16x?x?xi1>)
+// CHECK: tm_tensor.attention ins(%{{.*}}, %{{.*}}, %{{.*}}, %[[BCAST_MASK]] : tensor<16x?x128xf16>, tensor<16x?x128xf16>, tensor<16x?x128xf16>, tensor<16x?x?xi1>)
+func.func @sdpa_bool_mask_both_seq_dynamic(%query: !torch.vtensor<[16,?,128],f16>, %key: !torch.vtensor<[16,?,128],f16>, %value: !torch.vtensor<[16,?,128],f16>, %mask: !torch.vtensor<[1,?,?],i1>) -> !torch.vtensor<[16,?,128],f16> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[16,?,128],f16>, !torch.vtensor<[16,?,128],f16>, !torch.vtensor<[16,?,128],f16>, !torch.vtensor<[1,?,?],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[16,?,128],f16>
+  return %0 : !torch.vtensor<[16,?,128],f16>
+}
+
+// -----
+
+// CHECK: #map = affine_map<(d0, d1, d2, d3) -> (d0, 0, d2, 0)>
+// CHECK-LABEL: @sdpa_bool_mask_4d_static_ones
+// CHECK: %[[MASK_IN:.*]] = torch_c.to_builtin_tensor %arg3 : !torch.vtensor<[1,1,1,1],i1> -> tensor<1x1x1x1xi1>
+// CHECK: %[[KEY:.*]] = torch_c.to_builtin_tensor %arg1 : !torch.vtensor<[1,16,?,128],f16> -> tensor<1x16x?x128xf16>
+// CHECK: %[[C2:.*]] = arith.constant 2 : index
+// CHECK: %[[KSEQ:.*]] = tensor.dim %[[KEY]], %[[C2]] : tensor<1x16x?x128xf16>
+// CHECK: %[[EMPTY_MASK:.*]] = tensor.empty(%[[KSEQ]]) : tensor<1x16x1x?xi1>
+// CHECK: %[[BCAST_MASK:.*]] = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "parallel", "parallel", "parallel"]} ins(%[[MASK_IN]] : tensor<1x1x1x1xi1>) outs(%[[EMPTY_MASK]] : tensor<1x16x1x?xi1>)
+// CHECK: %[[COLLAPSED_MASK:.*]] = tensor.collapse_shape %[[BCAST_MASK]] {{.*}} : tensor<1x16x1x?xi1> into tensor<16x1x?xi1>
+// CHECK: tm_tensor.attention ins(%{{.*}}, %{{.*}}, %{{.*}}, %[[COLLAPSED_MASK]] : tensor<16x1x128xf16>, tensor<16x?x128xf16>, tensor<16x?x128xf16>, tensor<16x1x?xi1>)
+func.func @sdpa_bool_mask_4d_static_ones(%query: !torch.vtensor<[1,16,1,128],f16>, %key: !torch.vtensor<[1,16,?,128],f16>, %value: !torch.vtensor<[1,16,?,128],f16>, %mask: !torch.vtensor<[1,1,1,1],i1>) -> !torch.vtensor<[1,16,1,128],f16> {
+  %float0 = torch.constant.float 0.000000e+00
+  %false = torch.constant.bool false
+  %none = torch.constant.none
+  %0 = torch.aten.scaled_dot_product_attention %query, %key, %value, %mask, %float0, %false, %none, %false : !torch.vtensor<[1,16,1,128],f16>, !torch.vtensor<[1,16,?,128],f16>, !torch.vtensor<[1,16,?,128],f16>, !torch.vtensor<[1,1,1,1],i1>, !torch.float, !torch.bool, !torch.none, !torch.bool -> !torch.vtensor<[1,16,1,128],f16>
+  return %0 : !torch.vtensor<[1,16,1,128],f16>
+}
+
+// -----
+
 // CHECK-LABEL: @scatter_src_i64_index
-// CHECK: tm_tensor.scatter {dimension_map = array<i64: 0, 1, 2>} unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x3xi64>) outs(%{{.*}} : tensor<10x8x6xf32>) {
+// CHECK: tm_tensor.scatter <dimension_map = [0, 1, 2]> unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x3xi64>) outs(%{{.*}} : tensor<10x8x6xf32>) {
 // CHECK:      ^bb0(%arg3: f32, %arg4: f32):
 // CHECK:        tm_tensor.yield %arg3 : f32
 // CHECK:      } -> tensor<10x8x6xf32>
@@ -112,7 +175,7 @@ func.func @scatter_src_i64_index(%arg0: !torch.vtensor<[10,8,6],f32>, %arg1: !to
 // -----
 
 // CHECK-LABEL: @scatter_src_i32_index
-// CHECK: tm_tensor.scatter {dimension_map = array<i64: 0, 1, 2>} unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x3xi32>) outs(%{{.*}} : tensor<10x8x6xf32>) {
+// CHECK: tm_tensor.scatter <dimension_map = [0, 1, 2]> unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x3xi32>) outs(%{{.*}} : tensor<10x8x6xf32>) {
 // CHECK:      ^bb0(%arg3: f32, %arg4: f32):
 // CHECK:        tm_tensor.yield %arg3 : f32
 // CHECK:      } -> tensor<10x8x6xf32>
@@ -125,7 +188,7 @@ func.func @scatter_src_i32_index(%arg0: !torch.vtensor<[10,8,6],f32>, %arg1: !to
 // -----
 
 // CHECK-LABEL: @scatter_src_dim2
-// CHECK: tm_tensor.scatter {dimension_map = array<i64: 0, 1, 2, 3>} unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x4xi64>) outs(%{{.*}} : tensor<2x2x5x8xf32>) {
+// CHECK: tm_tensor.scatter <dimension_map = [0, 1, 2, 3]> unique_indices(false) ins(%{{.*}}, %{{.*}} : tensor<?xf32>, tensor<?x4xi64>) outs(%{{.*}} : tensor<2x2x5x8xf32>) {
 // CHECK:      ^bb0(%arg3: f32, %arg4: f32):
 // CHECK:        tm_tensor.yield %arg3 : f32
 // CHECK:      } -> tensor<2x2x5x8xf32>
@@ -133,4 +196,98 @@ func.func @scatter_src_dim2(%arg0: !torch.vtensor<[2,2,5,8],f32>, %arg1: !torch.
   %int2 = torch.constant.int 2
   %0 = torch.aten.scatter.src %arg0, %int2, %arg1, %arg2 : !torch.vtensor<[2,2,5,8],f32>, !torch.int, !torch.vtensor<[2,2,1,8],si64>, !torch.vtensor<[2,2,1,8],f32> -> !torch.vtensor<[2,2,5,8],f32>
   return %0 : !torch.vtensor<[2,2,5,8],f32>
+}
+
+// -----
+
+// CHECK-LABEL: @index_put_negative_index
+// CHECK:         %[[NEG:.*]] = torch.aten.lt.Scalar %arg1, %{{.*}} : !torch.vtensor<[2],si64>, !torch.int -> !torch.vtensor<[2],i1>
+// CHECK:         %[[WRAPPED:.*]] = torch.aten.add.Scalar %arg1, %{{.*}}, %{{.*}} : !torch.vtensor<[2],si64>, !torch.int, !torch.int -> !torch.vtensor<[2],si64>
+// CHECK:         %[[INDEX:.*]] = torch.aten.where.self %[[NEG]], %[[WRAPPED]], %arg1
+// CHECK:         torch.aten.broadcast_to %[[INDEX]]
+// CHECK:         tm_tensor.scatter
+func.func @index_put_negative_index(%arg0: !torch.vtensor<[5,4],f32>, %arg1: !torch.vtensor<[2],si64>, %arg2: !torch.vtensor<[2,4],f32>) -> !torch.vtensor<[5,4],f32> {
+  %false = torch.constant.bool false
+  %0 = torch.prim.ListConstruct %arg1 : (!torch.vtensor<[2],si64>) -> !torch.list<vtensor>
+  %1 = torch.aten.index_put.hacked_twin %arg0, %0, %arg2, %false : !torch.vtensor<[5,4],f32>, !torch.list<vtensor>, !torch.vtensor<[2,4],f32>, !torch.bool -> !torch.vtensor<[5,4],f32>
+  return %1 : !torch.vtensor<[5,4],f32>
+}
+
+// -----
+
+// CHECK-LABEL: @sort_ui8
+// CHECK:         tm_tensor.sort dimension(0) outs(%{{.*}}, %{{.*}} : tensor<?xi8>, tensor<?xi64>) {
+// CHECK:         ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8, %{{.*}}: i64, %{{.*}}: i64):
+// CHECK:           arith.cmpi ule, %[[LHS]], %[[RHS]] : i8
+func.func @sort_ui8(%arg0: !torch.vtensor<[?],ui8>) -> !torch.vtensor<[?],ui8> {
+  %int0 = torch.constant.int 0
+  %false = torch.constant.bool false
+  %values, %indices = torch.aten.sort %arg0, %int0, %false : !torch.vtensor<[?],ui8>, !torch.int, !torch.bool -> !torch.vtensor<[?],ui8>, !torch.vtensor<[?],si64>
+  return %values : !torch.vtensor<[?],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: @kthvalue_ui8
+// CHECK:         tm_tensor.topk dimension(0) ins(%{{.*}} : tensor<?xi8>) outs(%{{.*}}, %{{.*}} : tensor<2xi8>, tensor<2xi32>) {
+// CHECK:         ^bb0(%[[LHS:.*]]: i8, %[[RHS:.*]]: i8):
+// CHECK:           arith.cmpi ult, %[[LHS]], %[[RHS]] : i8
+func.func @kthvalue_ui8(%arg0: !torch.vtensor<[?],ui8>) -> !torch.vtensor<[],ui8> {
+  %int2 = torch.constant.int 2
+  %int0 = torch.constant.int 0
+  %false = torch.constant.bool false
+  %values, %indices = torch.aten.kthvalue %arg0, %int2, %int0, %false : !torch.vtensor<[?],ui8>, !torch.int, !torch.int, !torch.bool -> !torch.vtensor<[],ui8>, !torch.vtensor<[],si64>
+  return %values : !torch.vtensor<[],ui8>
+}
+
+// -----
+
+// With include_self=false, the self positions are first filled with the
+// smallest ui8 value, which is 0.
+// CHECK-LABEL: @scatter_reduce_amax_ui8
+// CHECK:         tensor.insert_slice
+// CHECK:         %[[INIT:.*]] = arith.constant 0 : i8
+// CHECK:         %[[FILL:.*]] = linalg.fill ins(%[[INIT]] : i8)
+// CHECK:         %[[SELF:.*]] = tm_tensor.scatter {{.*}} ins(%[[FILL]], %{{.*}} : tensor<?xi8>, tensor<?x1xi64>)
+// CHECK:         tm_tensor.scatter {{.*}} outs(%[[SELF]] : tensor<10xi8>) {
+// CHECK:         ^bb0(%[[UPDATE:.*]]: i8, %[[CURRENT:.*]]: i8):
+// CHECK:           arith.maxui %[[UPDATE]], %[[CURRENT]] : i8
+func.func @scatter_reduce_amax_ui8(%arg0: !torch.vtensor<[10],ui8>, %arg1: !torch.vtensor<[4],si64>, %arg2: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[10],ui8> {
+  %int0 = torch.constant.int 0
+  %str = torch.constant.str "amax"
+  %false = torch.constant.bool false
+  %0 = torch.aten.scatter_reduce.two %arg0, %int0, %arg1, %arg2, %str, %false : !torch.vtensor<[10],ui8>, !torch.int, !torch.vtensor<[4],si64>, !torch.vtensor<[4],ui8>, !torch.str, !torch.bool -> !torch.vtensor<[10],ui8>
+  return %0 : !torch.vtensor<[10],ui8>
+}
+
+// -----
+
+// With include_self=false, the self positions are first filled with the
+// largest ui8 value, 255, which prints as -1.
+// CHECK-LABEL: @scatter_reduce_amin_ui8
+// CHECK:         tensor.insert_slice
+// CHECK:         %[[INIT:.*]] = arith.constant -1 : i8
+// CHECK:         %[[FILL:.*]] = linalg.fill ins(%[[INIT]] : i8)
+// CHECK:         %[[SELF:.*]] = tm_tensor.scatter {{.*}} ins(%[[FILL]], %{{.*}} : tensor<?xi8>, tensor<?x1xi64>)
+// CHECK:         tm_tensor.scatter {{.*}} outs(%[[SELF]] : tensor<10xi8>) {
+// CHECK:         ^bb0(%[[UPDATE:.*]]: i8, %[[CURRENT:.*]]: i8):
+// CHECK:           arith.minui %[[UPDATE]], %[[CURRENT]] : i8
+func.func @scatter_reduce_amin_ui8(%arg0: !torch.vtensor<[10],ui8>, %arg1: !torch.vtensor<[4],si64>, %arg2: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[10],ui8> {
+  %int0 = torch.constant.int 0
+  %str = torch.constant.str "amin"
+  %false = torch.constant.bool false
+  %0 = torch.aten.scatter_reduce.two %arg0, %int0, %arg1, %arg2, %str, %false : !torch.vtensor<[10],ui8>, !torch.int, !torch.vtensor<[4],si64>, !torch.vtensor<[4],ui8>, !torch.str, !torch.bool -> !torch.vtensor<[10],ui8>
+  return %0 : !torch.vtensor<[10],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: @scatter_reduce_mean_ui8
+// CHECK:         linalg.map { arith.divui } ins(%{{.*}}, %{{.*}} : tensor<10xi8>, tensor<10xi8>)
+func.func @scatter_reduce_mean_ui8(%arg0: !torch.vtensor<[10],ui8>, %arg1: !torch.vtensor<[4],si64>, %arg2: !torch.vtensor<[4],ui8>) -> !torch.vtensor<[10],ui8> {
+  %int0 = torch.constant.int 0
+  %str = torch.constant.str "mean"
+  %true = torch.constant.bool true
+  %0 = torch.aten.scatter_reduce.two %arg0, %int0, %arg1, %arg2, %str, %true : !torch.vtensor<[10],ui8>, !torch.int, !torch.vtensor<[4],si64>, !torch.vtensor<[4],ui8>, !torch.str, !torch.bool -> !torch.vtensor<[10],ui8>
+  return %0 : !torch.vtensor<[10],ui8>
 }

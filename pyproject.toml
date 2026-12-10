@@ -2,10 +2,7 @@
 # These must be enough to drive setup.py's CMake build of the MLIR Python
 # bindings under build isolation (cibuildwheel). Kept in sync with the
 # [dependency-groups].build table below and
-# externals/llvm-project/mlir/python/requirements.txt (re-sync on LLVM bumps),
-# minus numpy and ml_dtypes: the bindings build does not use them, and that
-# file's numpy<=2.1.2 has no cp314 wheels. numpy stays a runtime dependency
-# (setup.py install_requires).
+# externals/llvm-project/mlir/python/requirements.txt (re-sync on LLVM bumps).
 requires = [
     "setuptools",
     "wheel",
@@ -16,6 +13,8 @@ requires = [
     "nanobind>=2.9, <3.0",
     "PyYAML>=5.4.0, <=6.0.3",
     "typing_extensions>=4.12.2",
+    "numpy>=2.1.0, <=2.5.4",
+    "ml_dtypes>=0.5.0, <=0.6.0",
 ]
 build-backend = "setuptools.build_meta"
 

@@ -5,11 +5,16 @@
 
 # RUN: %PYTHON %s | FileCheck %s
 
+from typing import cast
+
 import torch
 import torch.nn as nn
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.export import Dim
+from torch._guards import active_fake_mode
 
 from torch_mlir import fx
+from torch_mlir.extras.fx_as_strided import rewrite_as_strided
 
 
 def run(f):
@@ -24,6 +29,16 @@ def import_module(module, *args):
     print(str(imported).split("{-#", 1)[0])
 
 
+def import_module_mutation(module, *args):
+    # experimental_support_mutation=True routes through import_program (the
+    # ExportedProgram path), which reads graph_signature output specs by node
+    # name. The default path (import_frozen_program) does not, so the mutation
+    # path is the one that exercises signature fixup after the as_strided
+    # rewrite erases nodes.
+    imported = fx.export_and_import(module, *args, experimental_support_mutation=True)
+    print(str(imported).split("{-#", 1)[0])
+
+
 def expect_reject(module, *args, **kwargs):
     try:
         fx.export_and_import(module, *args, **kwargs)
@@ -31,6 +46,78 @@ def expect_reject(module, *args, **kwargs):
         print(f"ValueError: {e}")
         return
     raise AssertionError("expected aten.as_strided.default import to fail")
+
+
+@run
+# CHECK-LABEL: test_as_strided_rewrite_preserves_fake_tensor_metadata
+# CHECK: original is FakeTensor: True
+# CHECK: fake mode disabled: True
+# CHECK: rewrite applied: True
+# CHECK: replacement is FakeTensor: True
+# CHECK: same FakeTensorMode: True
+def test_as_strided_rewrite_preserves_fake_tensor_metadata():
+    class M(nn.Module):
+        def forward(self, x):
+            return torch.ops.aten.as_strided.default(x, [2, 2], [4, 1], 0)
+
+    program = torch.export.export(
+        M(), (torch.arange(12, dtype=torch.float32).reshape(3, 4),)
+    )
+    original = program.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.as_strided.default
+    )[0]
+    original_value = original.meta["val"]
+    print("original is FakeTensor:", isinstance(original_value, FakeTensor))
+
+    print("fake mode disabled:", active_fake_mode() is None)
+    rewritten = rewrite_as_strided(program.graph)
+    print("rewrite applied:", rewritten)
+
+    replacement = program.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.index.Tensor
+    )[0]
+    replacement_value = replacement.meta["val"]
+    replacement_is_fake = isinstance(replacement_value, FakeTensor)
+    print("replacement is FakeTensor:", replacement_is_fake)
+    same_fake_mode = (
+        replacement_is_fake and replacement_value.fake_mode is original_value.fake_mode
+    )
+    print("same FakeTensorMode:", same_fake_mode)
+
+
+@run
+# CHECK-LABEL: test_as_strided_rewrite_materialized_indices_under_fake_tensor_mode
+# CHECK: rewrite applied: True
+# CHECK: index_nodes len: 1
+# CHECK: indices are materialized tensors: True
+def test_as_strided_rewrite_materialized_indices_under_fake_tensor_mode():
+    class M(nn.Module):
+        def forward(self, x):
+            return torch.ops.aten.as_strided.default(x, [2, 2], [4, 1], 0)
+
+    program = torch.export.export(
+        M(),
+        (torch.arange(12, dtype=torch.float32),),  # 1-D input
+    )
+
+    original = program.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.as_strided.default
+    )[0]
+    original_value = cast(FakeTensor, original.meta["val"])
+
+    with original_value.fake_mode:
+        rewritten = rewrite_as_strided(program.graph)
+    print("rewrite applied:", rewritten)
+
+    replacement = program.graph.find_nodes(
+        op="call_function", target=torch.ops.aten.index.Tensor
+    )[0]
+    index_nodes = cast(list[torch.fx.Node], replacement.args[1])
+    print("index_nodes len:", len(index_nodes))
+
+    index_tensor = program.graph_module.get_buffer(cast(str, index_nodes[0].target))
+    materialized = not isinstance(index_tensor, FakeTensor) and not index_tensor.is_meta
+    print("indices are materialized tensors:", materialized)
 
 
 @run
@@ -131,7 +218,7 @@ def test_as_strided_after_to_channels_last():
 @run
 # CHECK-LABEL: test_as_strided_after_contiguous
 # CHECK: func.func @main(%arg0: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[2,2],f32>
-# CHECK: %[[CONTIG_VIEW:.*]] = torch.aten.transpose.int %arg0
+# CHECK: %[[CONTIG_VIEW:.*]] = torch.aten.permute %arg0
 # CHECK: %[[CONTIG_BASE:.*]] = torch.aten.clone %[[CONTIG_VIEW]]
 # CHECK: %[[CONTIG_INDEX0:.*]] = torch.vtensor.literal{{.*}}tensor<2x2xsi64>
 # CHECK: %[[CONTIG_INDEX1:.*]] = torch.vtensor.literal{{.*}}tensor<2x2xsi64>
@@ -272,3 +359,26 @@ def test_as_strided_rejects_unmappable_program_input():
         M(),
         torch.arange(8, dtype=torch.float32)[::2],
     )
+
+
+@run
+# CHECK-LABEL: test_as_strided_output_mutation_path
+# CHECK: func.func @main(%arg0: !torch.vtensor<[3,4],f32>) -> !torch.vtensor<[2,2],f32>
+# CHECK: %[[M_INDEX0:.*]] = torch.vtensor.literal{{.*}}tensor<2x2xsi64>
+# CHECK: %[[M_INDEX1:.*]] = torch.vtensor.literal{{.*}}tensor<2x2xsi64>
+# CHECK: %[[M_INDICES:.*]] = torch.prim.ListConstruct %[[M_INDEX0]], %[[M_INDEX1]] : (!torch.vtensor<[2,2],si64>, !torch.vtensor<[2,2],si64>) -> !torch.list<optional<vtensor>>
+# CHECK-NOT: torch.aten.as_strided
+# CHECK: %[[M_RESULT:.*]] = torch.aten.index.Tensor %arg0, %[[M_INDICES]] : !torch.vtensor<[3,4],f32>, !torch.list<optional<vtensor>> -> !torch.vtensor<[2,2],f32>
+# CHECK-NOT: torch.aten.as_strided
+# CHECK: return %[[M_RESULT]] : !torch.vtensor<[2,2],f32>
+def test_as_strided_output_mutation_path():
+    # Regression: when as_strided is a graph output and import goes through the
+    # ExportedProgram path (experimental_support_mutation=True), the rewrite
+    # erases the as_strided node but its output spec still referenced it by
+    # name, raising KeyError. The importer must remap the signature to the
+    # replacement node.
+    class M(nn.Module):
+        def forward(self, x):
+            return torch.ops.aten.as_strided.default(x, [2, 2], [4, 1], 0)
+
+    import_module_mutation(M(), torch.arange(12, dtype=torch.float32).reshape(3, 4))

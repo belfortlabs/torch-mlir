@@ -27,6 +27,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Type,
     TYPE_CHECKING,
     Union,
     Iterable,
@@ -55,6 +56,7 @@ from torch._ops import (
 from torch._subclasses import (
     FakeTensor as TorchFakeTensor,
 )
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from torch.fx import (
     Graph,
@@ -90,6 +92,8 @@ except ModuleNotFoundError:
     IntInfinity = None
     NegativeIntInfinity = None
 
+from torch.utils._sympy.functions import FloorDiv
+
 from torch.fx.node import (
     Argument as NodeArgument,
 )
@@ -98,6 +102,7 @@ from ..ir import (
     AffineAddExpr,
     AffineConstantExpr,
     AffineExpr,
+    AffineFloorDivExpr,
     AffineMap,
     AffineMapAttr,
     AffineModExpr,
@@ -106,6 +111,7 @@ from ..ir import (
     ArrayAttr,
     Attribute,
     Block,
+    BlockArgument,
     Context,
     DenseElementsAttr,
     DenseResourceElementsAttr,
@@ -142,7 +148,6 @@ from ..dialects import (
     func as func_dialect,
 )
 
-
 __all__ = [
     "FxImporter",
 ]
@@ -159,6 +164,7 @@ TORCH_DTYPE_TO_MLIR_TYPE_ASM = {
     torch.float32: "f32",
     torch.float64: "f64",
     torch.uint8: "ui8",
+    torch.uint32: "ui32",
     torch.int8: "si8",
     torch.int16: "si16",
     torch.int32: "si32",
@@ -189,6 +195,7 @@ TORCH_DTYPE_TO_MLIR_TYPE: Dict[torch.dtype, Callable[[], IrType]] = {
     torch.float32: lambda: F32Type.get(),
     torch.float64: lambda: F64Type.get(),
     torch.uint8: lambda: IntegerType.get_unsigned(8),
+    torch.uint32: lambda: IntegerType.get_unsigned(32),
     torch.int8: lambda: IntegerType.get_signed(8),
     torch.int16: lambda: IntegerType.get_signed(16),
     torch.int32: lambda: IntegerType.get_signed(32),
@@ -217,6 +224,7 @@ TORCH_DTYPE_TO_NPY_TYPE = {
     # torch.qint8: None, # no equivalent np datatype
     # torch.quint8: None,
     torch.uint8: np.uint8,
+    torch.uint32: np.uint32,
     torch.int8: np.int8,
     torch.int16: np.int16,
     torch.int32: np.int32,
@@ -254,6 +262,7 @@ TORCH_DTYPE_TO_INT = {
     # torch.quint8: 13,
     # torch.qint32 14
     torch.bfloat16: 15,
+    torch.uint32: 28,
 }
 # Type entries added only in torch with higher version
 OPTIONAL_TORCH_DTYPE_TO_INT = {
@@ -261,8 +270,8 @@ OPTIONAL_TORCH_DTYPE_TO_INT = {
     "float8_e4m3fn": 24,
     "float8_e5m2fnuz": 25,
     "float8_e4m3fnuz": 26,
-    "float8_e8m0fnu": 28,
-    "float4_e2m1fn_x2": 29,
+    "float8_e8m0fnu": 44,
+    "float4_e2m1fn_x2": 45,
 }
 for dtype_str, dtype_int in OPTIONAL_TORCH_DTYPE_TO_INT.items():
     if hasattr(torch, dtype_str):
@@ -294,9 +303,10 @@ PY_BUILTIN_TO_TORCH_OP = {
     "ge": torch.ops.aten.ge,
     "ne": torch.ops.aten.ne,
     "gt": torch.ops.aten.gt,
-    "mod": torch.ops.aten.fmod,
+    "mod": torch.ops.aten.remainder,
     "eq": torch.ops.aten.eq,
     "floordiv": torch.ops.aten.floordiv,
+    "neg": torch.ops.aten.neg,
 }
 
 # torch with cuda has a __version__ that looks like  "2.1.0+cu113",
@@ -393,6 +403,12 @@ def sympy_expr_to_semi_affine_expr(
             sympy_expr_to_semi_affine_expr(dividend, symbols_map),
             sympy_expr_to_semi_affine_expr(divisor, symbols_map),
         )
+    elif isinstance(expr, FloorDiv):
+        dividend, divisor = expr.args
+        return AffineFloorDivExpr.get(
+            sympy_expr_to_semi_affine_expr(dividend, symbols_map),
+            sympy_expr_to_semi_affine_expr(divisor, symbols_map),
+        )
     else:
         raise NotImplementedError(
             f"Translation of sympy.Expr of type {type(expr)} not implemented yet."
@@ -467,20 +483,13 @@ def is_builtin_function_or_method(obj: Any) -> bool:
     return isinstance(obj, (BuiltinMethodType, BuiltinFunctionType))
 
 
-# Reserved `torch.fx.Node.meta` keys consumed by the importer to attach MLIR
-# attributes to emitted ops / function arguments.
-#
-#   node.meta["mlir.attrs"]     -> Dict[str, Any]     (op attributes)
-#   node.meta["mlir.arg_attrs"] -> Dict[str, Any]     (only on placeholders)
-#
-# Values are coerced to MLIR `Attribute`s via `_coerce_mlir_attr`. Pre-built
-# `Attribute` objects pass through unchanged.
-MLIR_OP_ATTRS_META_KEY = "mlir.attrs"
-MLIR_ARG_ATTRS_META_KEY = "mlir.arg_attrs"
-
-
 def _coerce_mlir_attr(value: Any, context: Context) -> Optional[Attribute]:
     """Convert a Python value into an MLIR `Attribute`.
+
+    Note that Python `bool` values (`True` / `False`) model MLIR `UnitAttr`
+    (`True` -> `UnitAttr`, `False` -> omitted). When boolean value semantics
+    (`true` / `false`) are required, construct and pass explicit
+    `mlir.ir.BoolAttr` objects instead.
 
     Returns `None` for values that should be skipped (e.g. `False` on a unit
     attr channel). Raises `TypeError` for unsupported Python types.
@@ -490,7 +499,9 @@ def _coerce_mlir_attr(value: Any, context: Context) -> Optional[Attribute]:
     if value is None:
         return None
     if isinstance(value, bool):
-        # Booleans model unit attrs: True -> present, False -> absent.
+        # Booleans model unit attrs: True -> UnitAttr, False -> omitted (None).
+        # To get MLIR boolean value semantics (`true` / `false`), pass an
+        # explicit `mlir.ir.BoolAttr`.
         return UnitAttr.get(context=context) if value else None
     if isinstance(value, int):
         return IntegerAttr.get(IntegerType.get_signless(64, context=context), value)
@@ -511,58 +522,22 @@ def _coerce_mlir_attr(value: Any, context: Context) -> Optional[Attribute]:
 
 
 # User-supplied attributes (from `mlir.attrs` / `mlir.arg_attrs` meta) are
-# emitted by the importer with this prefix, so backend-lowering patterns that
-# opt in (e.g. ConvertElementwiseOp in TorchToLinalg) can forward exactly
-# these attrs without leaking unrelated discardable attrs (dialect internals
-# etc.). The `torch-lift-user-attrs` pass at the end of the lowering pipeline
-# strips this prefix to expose the user's chosen names.
-USER_ATTR_PREFIX = "mlir.user."
-
-
-def _apply_op_attrs_from_meta(
-    operation: Operation, node: torch_fx.Node, context: Context
-) -> None:
-    """Read `node.meta['mlir.attrs']` and emit each entry as `mlir.user.<k>`."""
-    attrs = node.meta.get(MLIR_OP_ATTRS_META_KEY)
-    if not attrs:
-        return
-    with Location.unknown(context):
-        for key, value in attrs.items():
-            mlir_attr = _coerce_mlir_attr(value, context)
-            if mlir_attr is None:
-                continue
-            operation.attributes[USER_ATTR_PREFIX + key] = mlir_attr
-
-
-def _apply_arg_attrs_from_meta(
-    func_op: Any,
-    placeholder_nodes: Sequence[torch_fx.Node],
-    context: Context,
-) -> None:
-    """Read `mlir.arg_attrs` and emit per-arg attrs as `mlir.user.<k>`.
-
-    `placeholder_nodes` must be the ordered list of FX nodes that correspond
-    1:1 to the function's arguments (same order as `func_op` block args).
-    """
-    num_args = len(placeholder_nodes)
-    per_arg: List[Dict[str, Attribute]] = [{} for _ in range(num_args)]
-    any_attrs = False
-    with Location.unknown(context):
-        for i, node in enumerate(placeholder_nodes):
-            attrs = node.meta.get(MLIR_ARG_ATTRS_META_KEY)
-            if not attrs:
-                continue
-            for key, value in attrs.items():
-                mlir_attr = _coerce_mlir_attr(value, context)
-                if mlir_attr is None:
-                    continue
-                per_arg[i][USER_ATTR_PREFIX + key] = mlir_attr
-                any_attrs = True
-        if not any_attrs:
-            return
-        func_op.arg_attrs = ArrayAttr.get(
-            [DictAttr.get(d, context=context) for d in per_arg], context=context
-        )
+# emitted by the importer under this reserved namespace, so backend-lowering
+# patterns that opt in (e.g. ConvertElementwiseOp in TorchToLinalg) can forward
+# exactly these attrs without leaking unrelated discardable attrs (dialect
+# internals etc.).
+#
+# The namespace is deliberately retained all the way to the backend contract
+# rather than stripped: lifting user-chosen names to the top level can collide
+# with an op's inherent attributes (e.g. `value` on `arith.constant`) or
+# silently overwrite an existing discardable attr.
+#
+# Two payload shapes are used, one per annotation site:
+#   * op results: `mlir.user = [{...}, {...}]`, an array of dictionaries
+#     indexed by result number.
+#   * function arguments: `mlir.user = {...}`, a single dictionary, since an
+#     argument denotes exactly one value.
+USER_ATTR_PREFIX = "mlir.user"
 
 
 def is_scalar_arg(arg: NodeArgument) -> bool:
@@ -648,6 +623,9 @@ class FxImporter:
       be one reference tracker per import, but this can be injected to share
       the same uniqueing across imports (i.e. if building multiple functions
       into the same context or module).
+    * graph_node_importer_cls: A GraphNodeImporter subclass used for each
+      imported FX graph. It can extend or override node importing behavior,
+      including ``_import_hop_<name>`` methods for higher-order operators.
     """
 
     __slots__ = [
@@ -657,6 +635,7 @@ class FxImporter:
         "_m_ip",
         "_py_attr_tracker",
         "_hooks",
+        "_graph_node_importer_cls",
         "symbol_table",
         "_graph_module_to_func_name",
         "_func_name_counter",
@@ -670,6 +649,7 @@ class FxImporter:
         config_check: bool = True,
         py_attr_tracker: Optional["RefTracker"] = None,
         hooks: Optional[FxImporterHooks] = None,
+        graph_node_importer_cls: Optional[Type["GraphNodeImporter"]] = None,
     ):
         if module is not None:
             assert context is None, "If configuring with a Module, context must be None"
@@ -685,6 +665,7 @@ class FxImporter:
         self._cc = ContextCache(self._c, py_attr_tracker=self._py_attr_tracker)
         self._m_ip = InsertionPoint(self._m.body)
         self._hooks = hooks or FxImporterHooks()
+        self._graph_node_importer_cls = graph_node_importer_cls or GraphNodeImporter
         self.symbol_table = SymbolTable(self._m.operation)
         self._hooks.prepare_module(self._m.operation)
         # Used specifically in HOPs to map module IDs to function names
@@ -793,7 +774,7 @@ class FxImporter:
         # producer for the output.
         user_outputs: List[Optional[Node]] = []
         user_output_types: List[IrType] = []
-        for i, output_spec in enumerate(sig.output_specs):
+        for output_spec in sig.output_specs:
             kind = output_spec.kind
             arg = output_spec.arg
             if kind == OutputKind.USER_OUTPUT:
@@ -811,7 +792,7 @@ class FxImporter:
                     )
                 elif isinstance(arg, ConstantArgument):
                     # Constant Outputs don't have a node so we will only store their values
-                    constant_output_values[i] = arg.value
+                    constant_output_values[len(user_outputs)] = arg.value
                     # Placeholder for constant outputs in the node list
                     user_outputs.append(None)
                     user_output_types.append(self._cc.value_info_to_type(arg.value))
@@ -918,10 +899,9 @@ class FxImporter:
             # causes various lowerings to be able to emit more efficient code or
             # handle more cases. See isAssumingStrictSymbolicShapes().
             func_op.attributes["torch.assume_strict_symbolic_shapes"] = UnitAttr.get()
-            _apply_arg_attrs_from_meta(func_op, user_inputs, self._c)
             entry_block = Block.create_at_start(func_op.body, ftype.inputs)
 
-        node_importer = GraphNodeImporter(
+        node_importer = self._graph_node_importer_cls(
             self,
             self._c,
             self._cc,
@@ -1059,16 +1039,11 @@ class FxImporter:
                         "Could not find state mapping for tensor constants"
                     ) from e
                 arg_replacements[input_name] = state_value
-        else:
-            # Lift buffers.
-            for input_name, state_name in sig.inputs_to_buffers.items():
-                try:
-                    state_value = state_dict[state_name]
-                except KeyError as e:
-                    raise AssertionError(
-                        "Could not find state mapping for buffer"
-                    ) from e
-                arg_replacements[input_name] = state_value
+
+        # Always lift buffers.
+        buffers = dict(prog.named_buffers())
+        for input_name, state_name in sig.inputs_to_buffers.items():
+            arg_replacements[input_name] = buffers[state_name]
 
         # Lift parameters.
         for input_name, state_name in sig.inputs_to_parameters.items():
@@ -1173,10 +1148,8 @@ class FxImporter:
                 ip=self._m_ip,
                 visibility=func_visibility,
             )
-            placeholders = [n for n in g.nodes if n.op == "placeholder"]
-            _apply_arg_attrs_from_meta(func, placeholders, self._c)
             entry_block = Block.create_at_start(func.body, ftype.inputs)
-        node_importer = GraphNodeImporter(
+        node_importer = self._graph_node_importer_cls(
             self,
             self._c,
             self._cc,
@@ -1376,7 +1349,7 @@ class ContextCache:
 
         raise NotImplementedError(
             f"Could not deduce type from value info: "
-            f"tensor_meta={tensor_meta}, val={val} {type(val)}, sparsity={sparsity}"
+            f"tensor_meta={tensor_meta}, val={val} {type(val)}"
         )
 
     def tensor_metadata_to_type(
@@ -1721,6 +1694,18 @@ class GraphNodeImporter:
                         and is_builtin_function_or_method(target)
                     ):
                         self._import_symbolic_torch_op(loc, node, target)
+                    elif (
+                        hasattr(torch.ops, "torch_mlir")
+                        and hasattr(torch.ops.torch_mlir, "annotate_and_pass_through")
+                        and target
+                        == torch.ops.torch_mlir.annotate_and_pass_through.default
+                    ) or (
+                        isinstance(target, TorchOpOverload)
+                        and getattr(target, "_op_namespace", None) == "torch_mlir"
+                        and getattr(target, "_op_name", None)
+                        == "annotate_and_pass_through"
+                    ):
+                        self._import_annotate_and_pass_through(loc, node)
                     elif isinstance(target, TorchOpOverload):
                         # Dispatch to an ATen op.
                         self._import_torch_op_overload(loc, node)
@@ -1760,6 +1745,82 @@ class GraphNodeImporter:
         temp_node.meta["val"] = torch.sym_float(param.meta["val"])
         self._import_torch_op_overload(loc, temp_node, temp_target)
         return temp_node
+
+    def _import_annotate_and_pass_through(self, loc: Location, node: torch_fx.Node):
+        if len(node.args) != 2 or not isinstance(node.args[1], dict):
+            raise ValueError(
+                f"annotate_and_pass_through expects 2 arguments (input, dict), got {node.args}"
+            )
+        input_val = self._import_argument(loc, node.args[0])
+        annotations = node.args[1]
+
+        with loc:
+            if isinstance(input_val, BlockArgument):
+                func_op = input_val.owner.owner
+                arg_attrs = getattr(func_op, "arg_attrs", None)
+                if arg_attrs is None:
+                    dicts = [{} for _ in range(len(input_val.owner.arguments))]
+                else:
+                    dicts = [{na.name: na.attr for na in d} for d in arg_attrs]
+
+                # An argument denotes a single value, so unlike the op case
+                # below there is no per-result indexing to do. The annotations
+                # are nested under a single `mlir.user` dictionary.
+                # Structure: mlir.user = {key for arg, ...}
+                arg_dict = dicts[input_val.arg_number]
+                existing = arg_dict.get(USER_ATTR_PREFIX, None)
+                if existing is None:
+                    user_attrs = {}
+                else:
+                    user_attrs = {na.name: na.attr for na in DictAttr(existing)}
+
+                for k, v in annotations.items():
+                    mlir_attr = _coerce_mlir_attr(v, self._c)
+                    if mlir_attr is not None:
+                        user_attrs[k] = mlir_attr
+
+                arg_dict[USER_ATTR_PREFIX] = DictAttr.get(user_attrs, context=self._c)
+                func_op.arg_attrs = ArrayAttr.get(
+                    [DictAttr.get(d, context=self._c) for d in dicts], context=self._c
+                )
+            else:
+                producer_op = input_val.owner
+                num_results = len(producer_op.results)
+
+                # Find which result index this value corresponds to
+                result_index = None
+                for i, result in enumerate(producer_op.results):
+                    if result == input_val:
+                        result_index = i
+                        break
+
+                if result_index is None:
+                    raise ValueError(
+                        f"Could not find result index for value in operation {producer_op}"
+                    )
+
+                # Get existing user attributes array or create new one
+                # Structure: mlir.user = [{dict for result 0}, {dict for result 1}, ...]
+                user_attr = producer_op.attributes.get(USER_ATTR_PREFIX, None)
+                if user_attr is None:
+                    # Create array of empty dicts, one per result
+                    dicts = [{} for _ in range(num_results)]
+                else:
+                    # Parse existing ArrayAttr of DictAttrs
+                    dicts = [{na.name: na.attr for na in d} for d in user_attr]
+
+                # Add annotations to the specific result's dictionary
+                for k, v in annotations.items():
+                    mlir_attr = _coerce_mlir_attr(v, self._c)
+                    if mlir_attr is not None:
+                        dicts[result_index][k] = mlir_attr
+
+                # Write back as ArrayAttr of DictAttrs
+                producer_op.attributes[USER_ATTR_PREFIX] = ArrayAttr.get(
+                    [DictAttr.get(d, context=self._c) for d in dicts], context=self._c
+                )
+
+        self.bind_node_value(node, input_val, 0)
 
     def _import_symbolic_torch_op(
         self,
@@ -2246,7 +2307,6 @@ class GraphNodeImporter:
         operation = _emit_operation(
             mlir_op_name, result_types=result_types, operands=operands, loc=loc
         )
-        _apply_op_attrs_from_meta(operation, node, self._c)
 
         # Record value mapping.
         for i, value in enumerate(operation.results):
@@ -2315,6 +2375,21 @@ class GraphNodeImporter:
                     loc=loc,
                 )
 
+    def _import_get_attr(self, loc: Location, node: Node) -> None:
+        """Bind an attribute once, resolving its qualified path from the module."""
+        # Use the same (Node, result_index) key as bind_node_value and
+        # resolve_node_value; one get_attr may feed multiple operations.
+        if (node, 0) in self._v:
+            return
+        obj = node.graph.owning_module
+        for component in node.target.split("."):
+            assert hasattr(
+                obj, component
+            ), f"Attempting to retrieve attribute '{node.target}' from module, but no such attribute exists"
+            obj = getattr(obj, component)
+        with loc:
+            self.bind_node_value(node, self._import_literal(obj))
+
     def _import_argument(
         self, loc: Location, arg: NodeArgument, expected_jit_type=None
     ) -> Value:
@@ -2325,15 +2400,8 @@ class GraphNodeImporter:
             if arg in self._multi_result_nodes:
                 raise RuntimeError(f"Attempt to de-reference a multi-result node")
 
-            # catch references to dynamically created constant attributes and make sure they have an origin in our module
-            if arg.op == "get_attr" and (arg.target, 0) not in self._v:
-                gm = arg.graph.owning_module
-                assert hasattr(
-                    gm, arg.target
-                ), f"Attempting to retrieve attribute '{arg.target}' from module, but no such attribute exists"
-                obj = getattr(gm, arg.target)
-                with loc:
-                    self.bind_node_value(arg, self._import_literal(obj))
+            if arg.op == "get_attr":
+                self._import_get_attr(loc, arg)
 
             argument_value = self.resolve_node_value(arg)
         elif isinstance(arg, torch_fx.immutable_collections.immutable_list):
@@ -2491,14 +2559,8 @@ class GraphNodeImporter:
             if isinstance(operand, Node):
                 if operand in self._multi_result_nodes:
                     raise RuntimeError(f"Attempt to de-reference a multi-result node")
-                if operand.op == "get_attr" and (operand, 0) not in self._v:
-                    gm = operand.graph.owning_module
-                    assert hasattr(
-                        gm, operand.target
-                    ), f"Attempting to retrieve attribute '{operand.target}' from module, but no such attribute exists"
-                    obj = getattr(gm, operand.target)
-                    with loc:
-                        self.bind_node_value(operand, self._import_literal(obj))
+                if operand.op == "get_attr":
+                    self._import_get_attr(loc, operand)
                 val = self.resolve_node_value(operand)
                 val_type = str(val.type)
                 assert (
@@ -2655,13 +2717,37 @@ def _make_vtensor_literal_op(
         assert (
             npy_dtype is not None
         ), f"Can not create literal tensor for unsupported datatype: {tensor.dtype}"
-        # We need a raw buffer of data in order to create an ElementsAttr for the invocation of torch.vtensor.literal,
-        # but torch.Tensor does not fulfill the python buffer/array interface hence we must convert to a numpy array to get
-        # a raw buffer of our data. We can't call torch.Tensor.numpy() directly because this internally forces a call to
-        # detach() which throws an error as we are operating in a FakeTensorMode, hence the simplest way to get this raw
-        # buffer is via the indirection: Tensor -> list -> numpy array. This allows us to create a vtensor literal as
-        # desired, but also limits which data types we can support in this function (see TORCH_DTYPE_TO_NPY_TYPE above)
-        np_tensor = np.array(tensor.tolist()).astype(npy_dtype)
+        if (
+            not isinstance(tensor, TorchFakeTensor)
+            and not tensor.is_meta
+            and tensor.layout == torch.strided
+            and tensor.dtype != torch.bool
+            and all(type(dim) is int for dim in tensor.shape)
+            and tensor.numel() > 1
+        ):
+            # Only concrete tensors with known storage reach this branch; do
+            # not disable fake mode to materialize a fake or symbolic tensor.
+            # A byte view avoids per-element Python objects and preserves exact
+            # low-precision encodings. The resource's explicit MLIR tensor type
+            # supplies the element type; uint8 is only the buffer transport.
+            # Copy because the resource retains its buffer: later mutations of
+            # the source tensor must not change the imported constant.
+            with unset_fake_temporarily():
+                np_tensor = (
+                    tensor.detach()
+                    .cpu()
+                    .resolve_conj()
+                    .resolve_neg()
+                    .contiguous()
+                    # A singleton final dimension can retain a non-unit stride.
+                    .reshape(-1)
+                    .view(torch.uint8)
+                    .numpy()
+                    .copy()
+                )
+        else:
+            # Retain the existing conversion for splats and special tensors.
+            np_tensor = np.array(tensor.tolist()).astype(npy_dtype)
         # One element constants are more optimizable as splat DenseElementsAttr. DenseResourceElementsAttr does not
         # support splats, so don't use it for that case. In addition, at the time of writing, it has bugs with handling
         # 0d tensors.
@@ -2675,6 +2761,8 @@ def _make_vtensor_literal_op(
                 type=element_type, array=np_tensor, shape=np_tensor.shape
             )
         else:
+            # Reinterpret, without converting values, so the buffer advertises
+            # the same element alignment as the original typed NumPy path.
             bytes_view = np_tensor.view(npy_dtype)
             tensor_type = create_mlir_tensor_type(tensor)
             shape_desc = "_".join([str(d) for d in tensor.shape])

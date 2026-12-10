@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Also available under a BSD-style license. See LICENSE.
 
-import functorch
 import torch
 
 from torch_mlir_e2e_test.framework import TestUtils
@@ -623,6 +622,31 @@ def ConstantPadNdPartialStaticModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(1, 1, 20, 20, 4, 4, low=-1))
 
 
+class ConstantPadNdNegativeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([4, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.constant_pad_nd(x, (8 - x.shape[-1], 3, 1, -1), 0.5)
+
+
+@register_test_case(module_factory=lambda: ConstantPadNdNegativeModule())
+def ConstantPadNdNegativeModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(4, 12))
+
+
+@register_test_case(module_factory=lambda: ConstantPadNdNegativeModule())
+def ConstantPadNdNegativeModule_positiveAmount(module, tu: TestUtils):
+    module.forward(tu.rand(4, 5))
+
+
 # ==============================================================================
 class ReflectionPad1dModule3dInput(torch.nn.Module):
     def __init__(self):
@@ -866,14 +890,14 @@ class PermuteNegativeIndexModule(torch.nn.Module):
         super().__init__()
 
     @export
-    @annotate_args([None, ([3, 4, 2], torch.float32, True)])
+    @annotate_args([None, ([1, 2, 3, 4], torch.float32, True)])
     def forward(self, x):
-        return x.permute(0, -1, 1)
+        return x.permute(0, -2, -1, 1)
 
 
 @register_test_case(module_factory=lambda: PermuteNegativeIndexModule())
 def PermuteNegativeIndexModule_basic(module, tu: TestUtils):
-    module.forward(tu.rand(3, 4, 2))
+    module.forward(tu.rand(1, 2, 3, 4))
 
 
 # ==============================================================================
@@ -1435,6 +1459,27 @@ def TensorsConcatPromoteDTypeModule_basic(module, tu: TestUtils):
     )
 
 
+class TensorsConcatUInt8FloatModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([3, 4], torch.uint8, True),
+            ([3, 4], torch.float32, True),
+        ]
+    )
+    def forward(self, x, y):
+        return torch.cat([x, y], dim=0)
+
+
+@register_test_case(module_factory=lambda: TensorsConcatUInt8FloatModule())
+def TensorsConcatUInt8FloatModule_basic(module, tu: TestUtils):
+    module.forward(tu.randint(3, 4, high=256).to(torch.uint8), tu.rand(3, 4))
+
+
 # ==============================================================================
 
 
@@ -1763,6 +1808,21 @@ class ColumnStack0dModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: ColumnStack0dModule())
 def ColumnStack0dModule_basic(module, tu: TestUtils):
     module.forward(torch.tensor(4.0), torch.tensor(1.0))
+
+
+# ==============================================================================
+
+
+class GatherScalarModule(torch.nn.Module):
+    @export
+    @annotate_args([None, ([], torch.float32, True), ([], torch.int64, True)])
+    def forward(self, tensor, index):
+        return torch.gather(tensor, 0, index), torch.gather(tensor, -1, index)
+
+
+@register_test_case(module_factory=lambda: GatherScalarModule())
+def GatherScalarModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor(-3.25), torch.tensor(0, dtype=torch.int64))
 
 
 # ==============================================================================
@@ -2127,6 +2187,33 @@ def EmbeddingModule1DIndices_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class EmbeddingForwardFlagsModule(torch.nn.Module):
+    @export
+    @annotate_args(
+        [
+            None,
+            ([10, 4], torch.float32, True),
+            ([2, 2], torch.int64, True),
+        ]
+    )
+    def forward(self, weight, indices):
+        scale_grad_by_freq = torch.nn.functional.embedding(
+            indices, weight, padding_idx=-1, scale_grad_by_freq=True
+        )
+        sparse = torch.nn.functional.embedding(
+            indices, weight, padding_idx=-1, sparse=True
+        )
+        return scale_grad_by_freq, sparse
+
+
+@register_test_case(module_factory=lambda: EmbeddingForwardFlagsModule())
+def EmbeddingForwardFlagsModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(10, 4), tu.randint(2, 2, high=10))
+
+
+# ==============================================================================
+
+
 class SoftmaxIntModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2357,6 +2444,64 @@ class SoftplusModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: SoftplusModule())
 def SoftplusModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 3))
+
+
+# ==============================================================================
+
+
+class SoftplusLargeMagnitudeModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.softplus(x)
+
+
+@register_test_case(module_factory=lambda: SoftplusLargeMagnitudeModule())
+def SoftplusLargeMagnitudeModule_basic(module, tu: TestUtils):
+    # Mixes large- and small-magnitude inputs of both signs. Large positives
+    # (x > 20) take the threshold shortcut (return x); the rest flow through the
+    # decomposition's stable arm. Checks softplus numerics stay correct across a
+    # wide input range.
+    module.forward(
+        torch.tensor([[100.0, -100.0, 90.0], [-90.0, 0.5, -0.5], [200.0, -200.0, 1.0]])
+    )
+
+
+# ==============================================================================
+
+
+class SoftplusHighThresholdModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([-1, -1], torch.float32, True),
+        ]
+    )
+    def forward(self, x):
+        return torch.ops.aten.softplus(x, 1, 100)
+
+
+@register_test_case(module_factory=lambda: SoftplusHighThresholdModule())
+def SoftplusHighThresholdModule_basic(module, tu: TestUtils):
+    # threshold = 100 keeps the ONNX export's outer threshold select (x > 100)
+    # from short-circuiting these inputs. The ONNX binder emits aten.softplus
+    # with the default threshold = 20, so inputs in (20, ~88) take the
+    # decomposition's inner threshold branch (x > 20 -> return x). They stay
+    # below the fp32 exp overflow point (~88.7) so eager softplus (which uses
+    # the naive log1p(exp(x)) inner formula) stays finite and matches.
+    module.forward(torch.tensor([[25.0, 50.0, 80.0], [21.0, 60.0, 42.0]]))
 
 
 # ==============================================================================
@@ -2671,6 +2816,49 @@ class RepeatInterleaveSelfIntNoDimModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: RepeatInterleaveSelfIntNoDimModule())
 def RepeatInterleaveSelfIntNoDimModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 4, 5))
+
+
+# ==============================================================================
+
+
+class RepeatInterleaveTensorModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2], torch.int32, True),
+        ]
+    )
+    def forward(self, repeats):
+        return torch.ops.aten.repeat_interleave.Tensor(repeats, output_size=200)
+
+
+@register_test_case(module_factory=lambda: RepeatInterleaveTensorModule())
+def RepeatInterleaveTensorModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([100, 100], dtype=torch.int32))
+
+
+class RepeatInterleaveTensorInt64Module(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([4], torch.int64, True),
+        ]
+    )
+    def forward(self, repeats):
+        return torch.ops.aten.repeat_interleave.Tensor(repeats, output_size=6)
+
+
+@register_test_case(module_factory=lambda: RepeatInterleaveTensorInt64Module())
+def RepeatInterleaveTensorInt64Module_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([0, 1, 2, 3], dtype=torch.int64))
 
 
 # ==============================================================================
@@ -5043,6 +5231,79 @@ def IsInfiniteModule_basic(module, tu: TestUtils):
 # ==============================================================================
 
 
+class AddbmmWithAlphaBetaModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 7], torch.float32, True),
+            ([5, 2, 9], torch.float32, True),
+            ([5, 9, 7], torch.float32, True),
+        ]
+    )
+    def forward(self, input, batch1, batch2):
+        return torch.ops.aten.addbmm(input, batch1, batch2, beta=0.5, alpha=2.0)
+
+
+@register_test_case(module_factory=lambda: AddbmmWithAlphaBetaModule())
+def AddbmmWithAlphaBetaModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 7), tu.rand(5, 2, 9), tu.rand(5, 9, 7))
+
+
+# ==============================================================================
+
+
+class AddbmmBetaZeroNonFiniteInputModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args(
+        [
+            None,
+            ([2, 7], torch.float32, True),
+            ([5, 2, 9], torch.float32, True),
+            ([5, 9, 7], torch.float32, True),
+        ]
+    )
+    def forward(self, input, batch1, batch2):
+        return torch.ops.aten.addbmm(input, batch1, batch2, beta=0.0, alpha=2.0)
+
+
+@register_test_case(module_factory=lambda: AddbmmBetaZeroNonFiniteInputModule())
+def AddbmmBetaZeroNonFiniteInputModule_basic(module, tu: TestUtils):
+    input = torch.tensor(
+        [
+            [
+                torch.nan,
+                torch.inf,
+                -torch.inf,
+                torch.nan,
+                torch.inf,
+                -torch.inf,
+                torch.nan,
+            ],
+            [
+                torch.inf,
+                -torch.inf,
+                torch.nan,
+                torch.inf,
+                -torch.inf,
+                torch.nan,
+                torch.inf,
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    module.forward(input, tu.rand(5, 2, 9), tu.rand(5, 9, 7))
+
+
+# ==============================================================================
+
+
 class BaddbmmDynamicModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -5452,6 +5713,18 @@ def AtenEmbeddingBagLastBagBoundaryModule_basic(module, tu: TestUtils):
 
 
 # ==============================================================================
+
+
+class CumsumScalarModule(torch.nn.Module):
+    @export
+    @annotate_args([None, ([], torch.float32, True)])
+    def forward(self, val):
+        return torch.ops.aten.cumsum(val, 0), torch.ops.aten.cumsum(val, -1)
+
+
+@register_test_case(module_factory=lambda: CumsumScalarModule())
+def CumsumScalarModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand())
 
 
 class CumsumModule(torch.nn.Module):
@@ -5938,6 +6211,113 @@ class SortTensorNegativeDimension(torch.nn.Module):
 @register_test_case(module_factory=lambda: SortTensorNegativeDimension())
 def SortTensorNegativeDimension_basic(module, tu: TestUtils):
     module.forward(tu.rand(3, 4, 5))
+
+
+class SortTensorInfStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([2], torch.float32, True)])
+    def forward(self, input):
+        return torch.sort(input)
+
+
+@register_test_case(module_factory=lambda: SortTensorInfStaticModule())
+def SortTensorInfStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([0.0, torch.inf]))
+
+
+class SortTensorNegInfDescendingStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([2], torch.float32, True)])
+    def forward(self, input):
+        return torch.sort(input, descending=True)
+
+
+@register_test_case(module_factory=lambda: SortTensorNegInfDescendingStaticModule())
+def SortTensorNegInfDescendingStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([0.0, -torch.inf]))
+
+
+class SortTensorNaNInfStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([6], torch.float32, True)])
+    def forward(self, input):
+        return torch.sort(input)
+
+
+@register_test_case(module_factory=lambda: SortTensorNaNInfStaticModule())
+def SortTensorNaNInfStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([0.0, torch.nan, torch.inf, -torch.inf, 2.0, -1.0]))
+
+
+class SortTensorLargeStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([129], torch.float32, True)])
+    def forward(self, input):
+        return torch.sort(input)
+
+
+@register_test_case(module_factory=lambda: SortTensorLargeStaticModule())
+def SortTensorLargeStaticModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(129))
+
+
+class SortTensorEmptyDimStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([2, 0], torch.float32, True)])
+    def forward(self, input):
+        return torch.sort(input, dim=1)
+
+
+@register_test_case(module_factory=lambda: SortTensorEmptyDimStaticModule())
+def SortTensorEmptyDimStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.empty(2, 0))
+
+
+class SortTensorUInt8(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([-1], torch.uint8, True)])
+    def forward(self, input):
+        values, indices = torch.sort(input)
+        return values.to(torch.int64), indices
+
+
+@register_test_case(module_factory=lambda: SortTensorUInt8())
+def SortTensorUInt8_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([255, 200, 128, 127, 5, 0], dtype=torch.uint8))
+
+
+class SortTensorUInt8Descending(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([-1], torch.uint8, True)])
+    def forward(self, input):
+        values, indices = torch.sort(input, descending=True)
+        return values.to(torch.int64), indices
+
+
+@register_test_case(module_factory=lambda: SortTensorUInt8Descending())
+def SortTensorUInt8Descending_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([0, 5, 127, 128, 200, 255], dtype=torch.uint8))
 
 
 class ArgsortTensor(torch.nn.Module):
@@ -6605,6 +6985,98 @@ def AtenTopKSmallestModule_basic(module, tu: TestUtils):
     module.forward(tu.rand(2, 40, 50))
 
 
+class AtenTopKZeroKStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([2, 4], torch.float32, True)])
+    def forward(self, x):
+        return torch.ops.aten.topk(x, k=0, dim=-1, largest=True, sorted=True)
+
+
+@register_test_case(module_factory=lambda: AtenTopKZeroKStaticModule())
+def AtenTopKZeroKStaticModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(2, 4))
+
+
+class AtenTopKInfStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 4], torch.float32, True)])
+    def forward(self, x):
+        return torch.ops.aten.topk(x, k=2, dim=-1, largest=True, sorted=True)
+
+
+@register_test_case(module_factory=lambda: AtenTopKInfStaticModule())
+def AtenTopKInfStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([[0.0, torch.inf, -1.0, 2.0]]))
+
+
+class AtenTopKSmallestNegInfStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 4], torch.float32, True)])
+    def forward(self, x):
+        return torch.ops.aten.topk(x, k=2, dim=-1, largest=False, sorted=True)
+
+
+@register_test_case(module_factory=lambda: AtenTopKSmallestNegInfStaticModule())
+def AtenTopKSmallestNegInfStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([[0.0, -torch.inf, 1.0, -2.0]]))
+
+
+class AtenTopKNaNInfStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 6], torch.float32, True)])
+    def forward(self, x):
+        return torch.ops.aten.topk(x, k=3, dim=-1, largest=True, sorted=True)
+
+
+@register_test_case(module_factory=lambda: AtenTopKNaNInfStaticModule())
+def AtenTopKNaNInfStaticModule_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([[0.0, torch.nan, torch.inf, -torch.inf, 2.0, -1.0]]))
+
+
+class AtenTopKSmallestNaNInfStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 8], torch.float32, True)])
+    def forward(self, x):
+        return torch.ops.aten.topk(x, k=6, dim=-1, largest=False, sorted=True)
+
+
+@register_test_case(module_factory=lambda: AtenTopKSmallestNaNInfStaticModule())
+def AtenTopKSmallestNaNInfStaticModule_basic(module, tu: TestUtils):
+    module.forward(
+        torch.tensor([[0.0, torch.nan, torch.inf, -torch.inf, 2.0, -1.0, -2.0, 1.0]])
+    )
+
+
+class AtenTopKLargeKStaticModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([1, 200], torch.float32, True)])
+    def forward(self, x):
+        return torch.ops.aten.topk(x, k=129, dim=-1, largest=True, sorted=True)
+
+
+@register_test_case(module_factory=lambda: AtenTopKLargeKStaticModule())
+def AtenTopKLargeKStaticModule_basic(module, tu: TestUtils):
+    module.forward(tu.rand(1, 200))
+
+
 # ==============================================================================
 
 
@@ -6952,6 +7424,23 @@ class AtenKthvalueDynamicDimsModule(torch.nn.Module):
 @register_test_case(module_factory=lambda: AtenKthvalueDynamicDimsModule())
 def AtenKthvalueDynamicDimsModule_basic(module, tu: TestUtils):
     module.forward(torch.randperm(4 * 2 * 8 * 3, dtype=torch.int32).reshape(4, 2, 8, 3))
+
+
+class AtenKthvalueUInt8Module(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+    @export
+    @annotate_args([None, ([6], torch.uint8, True)])
+    def forward(self, x):
+        values, indices = torch.ops.aten.kthvalue(x, k=5)
+        return values.to(torch.int64), indices
+
+
+@register_test_case(module_factory=lambda: AtenKthvalueUInt8Module())
+def AtenKthvalueUInt8Module_basic(module, tu: TestUtils):
+    module.forward(torch.tensor([255, 0, 200, 5, 128, 127], dtype=torch.uint8))
 
 
 # ==============================================================================

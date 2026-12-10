@@ -18,6 +18,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SparseTensor/IR/SparseTensor.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "torch-mlir/Conversion/TorchToLinalg/Utils.h"
 #include "torch-mlir/Conversion/Utils/Utils.h"
@@ -1765,16 +1766,15 @@ public:
     if (!matchPattern(op.getDim1(), m_TorchConstantInt(&dim1)))
       return rewriter.notifyMatchFailure(op, "dim1 must be constant");
 
-    auto inVector = adaptor.getSelf();
-    auto inType = cast<RankedTensorType>(inVector.getType());
-    auto inputRank = inType.getRank();
+    Value input = adaptor.getSelf();
+    auto inputType = cast<RankedTensorType>(input.getType());
+    int64_t inputRank = inputType.getRank();
     auto outType = cast<RankedTensorType>(
         getTypeConverter()->convertType(op->getResult(0).getType()));
-    if (inputRank <= 1 && inType == outType) {
-      rewriter.replaceOp(op, {adaptor.getSelf()});
+    if (inputRank <= 1 && inputType == outType) {
+      rewriter.replaceOp(op, input);
       return success();
     }
-    auto elementType = inType.getElementType();
 
     dim0 = toPositiveDim(dim0, inputRank);
     if (!isValidDim(dim0, inputRank))
@@ -1783,31 +1783,20 @@ public:
     if (!isValidDim(dim1, inputRank))
       return rewriter.notifyMatchFailure(op, "dim1 out of range");
 
-    auto loc = op.getLoc();
-
-    SmallVector<Value> outputDims;
-    for (auto i = 0; i < inputRank; i++)
-      outputDims.push_back(getDimOp(rewriter, loc, adaptor.getSelf(), i));
-    std::swap(outputDims[dim0], outputDims[dim1]);
-
-    Value outVector = tensor::EmptyOp::create(
-        rewriter, loc, getAsOpFoldResult(outputDims), elementType);
-
-    // Note: The empty tensor type may not match `outType` due to folding
-    // performed by `getAsOpFoldResult` of `tensor::DimOp`.
-    // Cast to `outType` if needed to ensure type consistency.
-    if (outVector.getType() != outType)
-      outVector = tensor::CastOp::create(rewriter, loc, outType, outVector);
-
     SmallVector<int64_t> permutation(inputRank);
     std::iota(permutation.begin(), permutation.end(), 0);
-    permutation[dim0] = dim1;
-    permutation[dim1] = dim0;
+    std::swap(permutation[dim0], permutation[dim1]);
+    RankedTensorType transposedType =
+        inputType.clone(applyPermutation(inputType.getShape(), permutation));
+    if (!tensor::CastOp::areCastCompatible(transposedType, outType))
+      return rewriter.notifyMatchFailure(
+          op, "expected a result type compatible with the transposed input");
 
-    auto transpose = linalg::TransposeOp::create(rewriter, loc, inVector,
-                                                 outVector, permutation)
-                         .getResult();
-    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outType, transpose);
+    Value transposed;
+    if (failed(torch_to_linalg::permuteTensor(op, rewriter, op.getLoc(),
+                                              permutation, input, transposed)))
+      return failure();
+    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outType, transposed);
     return success();
   }
 };
@@ -1870,15 +1859,15 @@ public:
     // If stride is negative, then flip the input tensor corresponding to that
     // dim, update the stride for flipped tensor by multiplying it by -1, and
     // update the offset as follows:
-    // flipped_offset = input_shape[dim] - (result_shape[dim] * flipped_stride)
+    // flipped_offset[dim] = input_shape[dim] - 1 - offsets[dim]
     //
     // For example:
     // Input = [0, 1, 2, 3, 4, 5]
-    // stride = [-2], result_shape = [2], offset = [3]
+    // stride = [-2], offset = [3]
     // Result = [3, 1]
     // After flipping:
     // Input = [5, 4, 3, 2, 1, 0]
-    // stride = [2], result_shape = [2], offset = [6 - (2 * 2)] = [2]
+    // stride = [2], offset = [6 - 1 - 3] = [2]
     // Result = [3, 1]
 
     Value flippedInput = torch_to_linalg::flipTensor(rewriter, loc, input,
@@ -1888,11 +1877,12 @@ public:
     Value isNegativeStride = arith::CmpIOp::create(
         rewriter, loc, arith::CmpIPredicate::slt, strides[dim], zero);
     strides[dim] = math::AbsIOp::create(rewriter, loc, strides[dim]);
-    Value resShapeMulStride =
-        arith::MulIOp::create(rewriter, loc, resultShape[dim], strides[dim]);
+    Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
     Value inputDim = tensor::DimOp::create(rewriter, loc, input, cstDim);
+    Value inputDimMinusOne =
+        arith::SubIOp::create(rewriter, loc, inputDim, one);
     Value flippedOffset =
-        arith::SubIOp::create(rewriter, loc, inputDim, resShapeMulStride);
+        arith::SubIOp::create(rewriter, loc, inputDimMinusOne, offsets[dim]);
     offsets[dim] = arith::SelectOp::create(rewriter, loc, isNegativeStride,
                                            flippedOffset, offsets[dim]);
 
@@ -1944,11 +1934,15 @@ public:
       return rewriter.notifyMatchFailure(op, "dim is statically invalid");
 
     auto outElemType = newResultType.getElementType();
+    Type outDtype = cast<BaseTensorType>(op.getType()).getDtype();
     for (size_t i = 0; i < tensors.size(); ++i) {
       auto inputType = cast<RankedTensorType>(tensors[i].getType());
       if (inputType.getElementType() != outElemType) {
         tensors[i] = torch_to_linalg::convertTensorToElementType(
-            rewriter, loc, tensors[i], outElemType);
+            rewriter, loc, tensors[i], outElemType,
+            /*srcOriginalDtype=*/
+            cast<BaseTensorType>(tensorsTorchType[i].getType()).getDtype(),
+            /*dstOriginalDtype=*/outDtype);
       }
     }
 
@@ -2570,22 +2564,34 @@ public:
               // on offset
               Value dim1IdxAdjusted;
               Value dim2IdxAdjusted;
+              Value lastInputIdx;
               if (offset < 0) {
                 Value absOffset =
                     arith::ConstantIndexOp::create(b, loc, -offset);
                 dim1IdxAdjusted = dim1Index;
                 dim2IdxAdjusted =
                     arith::AddIOp::create(b, loc, dim2Index, absOffset);
-                inputIndices.push_back(linalg::IndexOp::create(b, loc, dim2));
+                lastInputIdx = linalg::IndexOp::create(b, loc, dim2);
               } else {
                 Value constOffset =
                     arith::ConstantIndexOp::create(b, loc, offset);
                 dim1IdxAdjusted =
                     arith::AddIOp::create(b, loc, dim1Index, constOffset);
                 dim2IdxAdjusted = dim2Index;
-                inputIndices.push_back(linalg::IndexOp::create(b, loc, dim1));
+                lastInputIdx = linalg::IndexOp::create(b, loc, dim1);
               }
-
+              // Clamp the last input index to prevent out-of-bounds access.
+              // The loop iterates over the output dimensions which are larger
+              // than the input's last dimension when offset != 0. The
+              // out-of-bounds elements are discarded by the select below, but
+              // the extract itself must not read past the end of the tensor.
+              Value lastDimSize = getDimOp(b, loc, input, inputRank - 1);
+              Value lastDimSizeMinusOne = arith::SubIOp::create(
+                  b, loc, lastDimSize,
+                  arith::ConstantIndexOp::create(b, loc, 1));
+              Value clampedIdx = arith::MinUIOp::create(b, loc, lastInputIdx,
+                                                        lastDimSizeMinusOne);
+              inputIndices.push_back(clampedIdx);
               Value isDiagonal =
                   arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
                                         dim1IdxAdjusted, dim2IdxAdjusted);

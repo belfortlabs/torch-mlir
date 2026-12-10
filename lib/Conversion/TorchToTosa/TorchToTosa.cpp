@@ -10,15 +10,12 @@
 #include "torch-mlir/Conversion/TorchToTosa/TorchToTosa.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tosa/IR/TosaOps.h"
 #include "mlir/Dialect/Tosa/Utils/ConversionUtils.h"
-#include "mlir/IR/DialectResourceBlobManager.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
-#include "torch-mlir/Conversion/Passes.h"
 #include "torch-mlir/Conversion/TorchToTosa/TosaLegalizeCommon.h"
 #include "torch-mlir/Conversion/TorchToTosa/TosaLegalizeUtils.h"
 #include "torch-mlir/Conversion/Utils/Utils.h"
@@ -34,13 +31,12 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <tuple>
 #include <type_traits>
-
-#include "mlir/Dialect/Tosa/Utils/QuantUtils.h"
 
 using namespace mlir;
 using namespace mlir::torch;
@@ -98,6 +94,204 @@ static Value emitInclusiveScanByPowersOfTwo(Value running,
   return running;
 }
 
+// Group equal flattened destinations with a stable binary radix sort, then
+// compute their sums with a segmented inclusive scan. All scatters have unique
+// indices, and intermediate storage is linear in the update and output sizes.
+//
+// Before (small values used here to illustrate the sorted policy):
+//   flatIndex = [2,1,2,0], flatSrc = [3,5,7,11], destinations = 4
+// After (schematic TOSA, with reshapes omitted):
+//   keys, positions = [2,1,2,0], [0,1,2,3]
+//   // Each radix bit uses bitwise_and/equal, a prefix sum built from
+//   // pad/slice/add, and scatter to permute keys and positions together.
+//   keys, positions = [0,1,2,2], [3,1,0,2]
+//   values = tosa.gather(flatSrc, positions)             // [11,5,3,7]
+//   // At each scan distance, pad/slice shifts keys and values. Equal keys
+//   // select the added values; other entries retain their previous values.
+//   sums = segmented_scan(keys, values)                 // [11,5,3,10]
+//   // Route non-final entries to unique scratch rows: destinations + position.
+//   indices = tosa.select(same_as_next_key, [4,5,6,7], keys) // [0,1,6,2]
+//   scratch = tosa.scatter(zeros<1x8x1>, indices, sums)
+//   result = tosa.slice(scratch, first four rows)        // [11,5,10,0]
+// Return both the sums and a mask of destinations that received updates.
+static FailureOr<std::pair<Value, Value>>
+buildScatterAddSortedSums(AtenScatterAddOp op, Value flatIndex, Value flatSrc,
+                          int64_t destinations,
+                          ConversionPatternRewriter &rewriter) {
+  Location loc = op.getLoc();
+  int64_t updates =
+      cast<RankedTensorType>(flatIndex.getType()).getNumElements();
+  Type elementType = cast<RankedTensorType>(flatSrc.getType()).getElementType();
+  auto keyType = RankedTensorType::get({1, updates, 1}, rewriter.getI32Type());
+  auto valueType = RankedTensorType::get({1, updates, 1}, elementType);
+  auto maskType = RankedTensorType::get({1, updates, 1}, rewriter.getI1Type());
+  auto scatterIndexType =
+      RankedTensorType::get({1, updates}, rewriter.getI32Type());
+  auto reshape = [&](Value value, RankedTensorType type) -> Value {
+    return tosa::ReshapeOp::create(
+        rewriter, loc, type, value,
+        tosa::getTosaConstShape(rewriter, loc, type.getShape()));
+  };
+  auto slice = [&](Value value, int64_t start, int64_t size) -> Value {
+    auto type = cast<RankedTensorType>(value.getType());
+    return tosa::SliceOp::create(
+        rewriter, loc,
+        RankedTensorType::get({1, size, 1}, type.getElementType()), value,
+        tosa::getTosaConstShape(rewriter, loc, {0, start, 0}),
+        tosa::getTosaConstShape(rewriter, loc, {1, size, 1}));
+  };
+  auto shiftRight = [&](Value value, int64_t distance, Value padding) -> Value {
+    auto type = cast<RankedTensorType>(value.getType());
+    auto paddedType = RankedTensorType::get({1, updates + distance, 1},
+                                            type.getElementType());
+    Value padded = tosa::PadOp::create(
+        rewriter, loc, paddedType, value,
+        tosa::getTosaConstShape(rewriter, loc, {0, 0, distance, 0, 0, 0}),
+        padding);
+    return slice(padded, 0, updates);
+  };
+
+  SmallVector<int32_t> positions;
+  positions.reserve(updates);
+  for (int64_t i = 0; i < updates; ++i)
+    positions.push_back(static_cast<int32_t>(i));
+  auto range =
+      tosa::getConstTensor<int32_t>(rewriter, op, positions, {1, updates, 1});
+  auto zero = tosa::getConstTensor<int32_t>(rewriter, op, 0, {1, 1, 1});
+  auto one = tosa::getConstTensor<int32_t>(rewriter, op, 1, {1, 1, 1});
+  auto sentinel = tosa::getConstTensor<int32_t>(rewriter, op, -1, {1});
+  if (!range || !zero || !one || !sentinel)
+    return failure();
+
+  Value keys = reshape(flatIndex, keyType);
+  Value sourcePositions = *range;
+  // Sort keys and source positions together. The source values are gathered
+  // only once, after the permutation is known.
+  // Process bits from least to most significant, stably placing zero-bit
+  // entries before one-bit entries at each pass. For keys=[2,1,2,0], bit=1:
+  //   isZero = [true,false,true,true], zeroCount = [1,1,2,3], totalZeros = 3
+  //   zeroPosition = [0,0,1,2], onePosition = [2,3,3,3]
+  //   permutation = [0,3,1,2]  // Select the position for each entry's bit.
+  // Scattering keys and sourcePositions=[0,1,2,3] with that permutation gives
+  // keys=[2,2,0,1] and sourcePositions=[0,2,3,1]. The bit=2 pass then gives
+  // keys=[0,1,2,2] and sourcePositions=[3,1,0,2], preserving equal-key order.
+  for (int64_t bit = 1; updates > 1 && bit < destinations; bit <<= 1) {
+    auto bitMask = tosa::getConstTensor<int32_t>(
+        rewriter, op, static_cast<int32_t>(bit), {1, 1, 1});
+    if (!bitMask)
+      return failure();
+    Value keyBit =
+        tosa::BitwiseAndOp::create(rewriter, loc, keyType, keys, *bitMask);
+    Value isZero =
+        tosa::EqualOp::create(rewriter, loc, maskType, keyBit, *zero);
+    Value zeroCount = tosa::CastOp::create(rewriter, loc, keyType, isZero);
+    zeroCount = emitInclusiveScanByPowersOfTwo(zeroCount, rewriter, loc);
+    if (!zeroCount)
+      return failure();
+    Value totalZeros = slice(zeroCount, updates - 1, 1);
+    // zeroCount is inclusive, so a zero-bit entry's destination is its count
+    // minus one. Zero-bit destinations occupy [0, totalZeros).
+    Value zeroPosition =
+        tosa::SubOp::create(rewriter, loc, keyType, zeroCount, *one);
+    // For a one-bit entry at position i, i - zeroCount[i] counts preceding
+    // one-bit entries. Add totalZeros to place it after all zero-bit entries.
+    // These destinations occupy [totalZeros, updates), without duplicates.
+    Value onePosition =
+        tosa::SubOp::create(rewriter, loc, keyType, *range, zeroCount);
+    onePosition =
+        tosa::AddOp::create(rewriter, loc, keyType, onePosition, totalZeros);
+    Value permutation = tosa::SelectOp::create(rewriter, loc, keyType, isZero,
+                                               zeroPosition, onePosition);
+    permutation = reshape(permutation, scatterIndexType);
+    keys = tosa::ScatterOp::create(rewriter, loc, keyType, keys, permutation,
+                                   keys);
+    sourcePositions = tosa::ScatterOp::create(
+        rewriter, loc, keyType, sourcePositions, permutation, sourcePositions);
+  }
+
+  // Gather updates into sorted-key order. Showing only the update dimension:
+  //   flatSrc = [3,5,7,11], sourcePositions = [3,1,0,2]
+  //   keys = [0,1,2,2], values = [11,5,3,7]
+  Value values = tosa::GatherOp::create(
+      rewriter, loc, valueType, reshape(flatSrc, valueType),
+      reshape(sourcePositions, scatterIndexType));
+  auto valueZero = tosa::createZeroPointTensor(rewriter, loc, elementType, 0);
+  if (!valueZero)
+    return failure();
+  // Sorted equal keys form contiguous segments. Comparing keys at each scan
+  // distance prevents sums (including NaNs and infinities) crossing segments.
+  // For the gathered values above, the distance=1 stage computes:
+  //   shiftedKeys   = [-1,0,1,2], sameKey = [false,false,false,true]
+  //   shiftedValues = [0,11,5,3], sum = [11,16,8,10]
+  //   values        = [11,5,3,10]  // Select sum only within a segment.
+  // At distance=2, shiftedKeys=[-1,-1,0,1] matches no keys, so values stay
+  // unchanged. Each segment's final entry now contains its complete sum.
+  for (int64_t distance = 1; distance < updates; distance <<= 1) {
+    Value shiftedKeys = shiftRight(keys, distance, *sentinel);
+    Value sameKey =
+        tosa::EqualOp::create(rewriter, loc, maskType, keys, shiftedKeys);
+    Value shiftedValues = shiftRight(values, distance, *valueZero);
+    Value sum =
+        tosa::AddOp::create(rewriter, loc, valueType, values, shiftedValues);
+    values =
+        tosa::SelectOp::create(rewriter, loc, valueType, sameKey, sum, values);
+  }
+
+  // Only segment ends write to real destinations. Other entries write to
+  // distinct scratch rows, so every index in the final scatter is unique.
+  // Continuing with destinations=4 and the scanned values above:
+  //   keys             = [0,1,2,2], values = [11,5,3,10]
+  //   nextKeys         = [1,2,2,-1], sameNext = [false,false,true,false]
+  //   scratchPositions = [4,5,6,7]  // destinations + update position.
+  //   scatterIndices   = [0,1,6,2]  // Route the partial sum 3 to scratch.
+  // Scattering into eight zero rows produces [11,5,10,0,0,0,3,0]. Slicing
+  // the first four rows discards scratch and gives the sums [11,5,10,0].
+  auto scratchOffset = tosa::getConstTensor<int32_t>(
+      rewriter, op, static_cast<int32_t>(destinations), {1, 1, 1});
+  if (!scratchOffset)
+    return failure();
+  Value scatterIndices = keys;
+  if (updates > 1) {
+    Value nextKeys = tosa::ConcatOp::create(
+        rewriter, loc, keyType,
+        ValueRange{slice(keys, 1, updates - 1),
+                   reshape(*sentinel, RankedTensorType::get(
+                                          {1, 1, 1}, rewriter.getI32Type()))},
+        rewriter.getI32IntegerAttr(1));
+    Value sameNext =
+        tosa::EqualOp::create(rewriter, loc, maskType, keys, nextKeys);
+    Value scratchPositions =
+        tosa::AddOp::create(rewriter, loc, keyType, *range, *scratchOffset);
+    scatterIndices = tosa::SelectOp::create(rewriter, loc, keyType, sameNext,
+                                            scratchPositions, keys);
+  }
+  auto scratchType =
+      RankedTensorType::get({1, destinations + updates, 1}, elementType);
+  auto scratch = tosa::getZerosLikeTensor(rewriter, op, scratchType);
+  if (!scratch)
+    return failure();
+  Value uniqueIndices = reshape(scatterIndices, scatterIndexType);
+  Value scattered = tosa::ScatterOp::create(rewriter, loc, scratchType,
+                                            *scratch, uniqueIndices, values);
+  Value sums = reshape(slice(scattered, 0, destinations),
+                       RankedTensorType::get({1, destinations}, elementType));
+
+  // Reuse the unique indices to mark segment ends. A zero sum still counts
+  // as an update; it must not be confused with an untouched destination.
+  auto touchedType = scratchType.clone(rewriter.getI1Type());
+  auto untouched = tosa::getZerosLikeTensor(rewriter, op, touchedType);
+  auto ones =
+      tosa::getSplatConstTensor<bool>(rewriter, op, true, {1, updates, 1});
+  if (!untouched || !ones)
+    return failure();
+  Value touched = tosa::ScatterOp::create(rewriter, loc, touchedType,
+                                          *untouched, uniqueIndices, *ones);
+  touched =
+      reshape(slice(touched, 0, destinations),
+              RankedTensorType::get({1, destinations}, rewriter.getI1Type()));
+  return std::make_pair(sums, touched);
+}
+
 static SmallVector<int64_t> permuteShape(ArrayRef<int64_t> originalShape,
                                          ArrayRef<int32_t> permutation) {
   SmallVector<int64_t> result;
@@ -105,6 +299,46 @@ static SmallVector<int64_t> permuteShape(ArrayRef<int64_t> originalShape,
   for (int32_t dim : permutation)
     result.push_back(originalShape[dim]);
   return result;
+}
+
+// Use i64 for i64 inputs and normalize other index types to i32.
+static Type getNormalizedIndexElementType(Type type) {
+  return type.isInteger(64) ? type : IntegerType::get(type.getContext(), 32);
+}
+
+// Select i64 if any index is i64, otherwise use i32.
+static Type getCommonIndexElementType(ValueRange indices) {
+  Type elementType;
+  for (Value index : indices) {
+    auto indexType = dyn_cast<TensorType>(index.getType());
+    if (!indexType)
+      return {};
+    if (!elementType || indexType.getElementType().isInteger(64))
+      elementType = getNormalizedIndexElementType(indexType.getElementType());
+  }
+  return elementType;
+}
+
+// Cast tensor indices to an i32 or i64 target type.
+// Returns a null Value for non-tensor input.
+static Value castTosaIndexToType(PatternRewriter &rewriter, Value index,
+                                 Type targetElementType) {
+  auto indexType = dyn_cast<TensorType>(index.getType());
+  if (!indexType)
+    return {};
+  if (indexType.getElementType() == targetElementType)
+    return index;
+
+  // i8 and i16 must pass through i32 when promoted to i64.
+  Type normalizedElementType =
+      getNormalizedIndexElementType(indexType.getElementType());
+  if (indexType.getElementType() != normalizedElementType)
+    index = tosa::tosaCastTensorToType(rewriter, index,
+                                       indexType.clone(normalizedElementType))
+                .value();
+  return tosa::tosaCastTensorToType(rewriter, index,
+                                    indexType.clone(targetElementType))
+      .value();
 }
 
 static bool isSupportedScaledMmDataElementType(Type type) {
@@ -733,19 +967,28 @@ static LogicalResult rewriteScaledMmToMatMulOp(
   Value scaledMatmul = tosa::createMulOpAndCast(
       rewriter, op, scaledMatmulTy, matmulF32, combinedScale, /*shift=*/0);
 
-  auto reshapedTy = RankedTensorType::get(resultTy.getShape(), f32Ty);
-  Value result =
-      tosa::ReshapeOp::create(
-          rewriter, loc, reshapedTy, scaledMatmul,
-          tosa::getTosaConstShape(rewriter, loc, getTensorShape(resultTy)))
-          .getResult();
+  // Add the bias while the accumulator is still rank 3.
   auto resultWithBiasOr =
-      addBiasToScaledMmAccumulator(result, bias, n, rewriter, loc);
+      addBiasToScaledMmAccumulator(scaledMatmul, bias, n, rewriter, loc);
+
   if (failed(resultWithBiasOr))
     return rewriter.notifyMatchFailure(
         op, "aten._scaled_mm expects bias to be a rank-1 tensor with N "
             "elements");
-  result = castScaledMmResultToType(*resultWithBiasOr, resultTy, rewriter);
+
+  // Keep the rank-3 shape, but use the requested output datatype.
+  auto epilogueResultTy = RankedTensorType::get(scaledMatmulTy.getShape(),
+                                                resultTy.getElementType());
+
+  Value result =
+      castScaledMmResultToType(*resultWithBiasOr, epilogueResultTy, rewriter);
+
+  // aten._scaled_mm still promises a rank-2 result, so reshape only at the end.
+  result = tosa::ReshapeOp::create(
+               rewriter, loc, resultTy, result,
+               tosa::getTosaConstShape(rewriter, loc, getTensorShape(resultTy)))
+               .getResult();
+
   rewriter.replaceOp(op, {result});
   return success();
 }
@@ -1018,16 +1261,10 @@ LogicalResult torchScalarToTosaTensor(ConversionPatternRewriter &rewriter,
     return rewriter.notifyMatchFailure(op,
                                        "Unable to extract the scalar constant");
 
-  int64_t numElem = 1;
-  for (int64_t dim : dshape)
-    numElem *= dim;
-
   if (isa<mlir::FloatType>(dtype)) {
     tosaTensor =
-        tosa::getConstTensor<float>(
-            rewriter, op,
-            SmallVector<float>(numElem, (isFloat ? doubleValue : intValue)),
-            dshape, dtype)
+        tosa::getSplatConstTensor<float>(
+            rewriter, op, (isFloat ? doubleValue : intValue), dshape, dtype)
             .value();
   } else if (auto intType = dyn_cast<mlir::IntegerType>(dtype)) {
     auto width = intType.getWidth();
@@ -1044,9 +1281,8 @@ LogicalResult torchScalarToTosaTensor(ConversionPatternRewriter &rewriter,
       }
       bool d = isFloat ? static_cast<bool>(doubleValue)
                        : static_cast<bool>(intValue);
-      tosaTensor = tosa::getConstTensor<bool>(
-                       rewriter, op, SmallVector<bool>(numElem, d), dshape)
-                       .value();
+      tosaTensor =
+          tosa::getSplatConstTensor<bool>(rewriter, op, d, dshape).value();
     } else if (width == 8) {
       if (!isInValidRange<int8_t>(isFloat, doubleValue, isInt, intValue)) {
         return rewriter.notifyMatchFailure(
@@ -1055,9 +1291,8 @@ LogicalResult torchScalarToTosaTensor(ConversionPatternRewriter &rewriter,
       }
       int8_t d = isFloat ? static_cast<int8_t>(doubleValue)
                          : static_cast<int8_t>(intValue);
-      tosaTensor = tosa::getConstTensor<int8_t>(
-                       rewriter, op, SmallVector<int8_t>(numElem, d), dshape)
-                       .value();
+      tosaTensor =
+          tosa::getSplatConstTensor<int8_t>(rewriter, op, d, dshape).value();
     } else if (width == 32) {
       if (!isInValidRange<int32_t>(isFloat, doubleValue, isInt, intValue)) {
         return rewriter.notifyMatchFailure(
@@ -1066,9 +1301,8 @@ LogicalResult torchScalarToTosaTensor(ConversionPatternRewriter &rewriter,
       }
       int32_t d = isFloat ? static_cast<int32_t>(doubleValue)
                           : static_cast<int32_t>(intValue);
-      tosaTensor = tosa::getConstTensor<int32_t>(
-                       rewriter, op, SmallVector<int32_t>(numElem, d), dshape)
-                       .value();
+      tosaTensor =
+          tosa::getSplatConstTensor<int32_t>(rewriter, op, d, dshape).value();
     } else if (width == 64) {
       if (!isInValidRange<int64_t>(isFloat, doubleValue, isInt, intValue)) {
         return rewriter.notifyMatchFailure(
@@ -1076,9 +1310,8 @@ LogicalResult torchScalarToTosaTensor(ConversionPatternRewriter &rewriter,
                 "of destination type");
       }
       int64_t d = (isFloat ? static_cast<int64_t>(doubleValue) : intValue);
-      tosaTensor = tosa::getConstTensor<int64_t>(
-                       rewriter, op, SmallVector<int64_t>(numElem, d), dshape)
-                       .value();
+      tosaTensor =
+          tosa::getSplatConstTensor<int64_t>(rewriter, op, d, dshape).value();
     }
   } else {
     return rewriter.notifyMatchFailure(op, "Usupported element type");
@@ -1131,7 +1364,6 @@ public:
     Value lhs = adaptor.getSelf();
     auto lhsType = dyn_cast<TensorType>(lhs.getType());
     Value rhs = adaptor.getOther();
-    auto rhsType = dyn_cast<TensorType>(rhs.getType());
 
     if (!lhsType)
       return rewriter.notifyMatchFailure(op,
@@ -1154,16 +1386,28 @@ public:
           op, "Only floating-point or integer datatype legalization supported");
     }
 
-    Type rhsAlphaMulElemType;
-    if (isa<mlir::FloatType>(outElemTy)) {
-      rhsAlphaMulElemType = outElemTy;
-    } else {
-      // if output type is 64, input type should also be 32
-      rhsAlphaMulElemType = rewriter.getIntegerType(32);
+    // TOSA requires i8/i16 operands to widen through i32 before i64.
+    if (outElemTy.isInteger(64)) {
+      for (Value *operand : {&lhs, &rhs}) {
+        auto operandType = dyn_cast<TensorType>(operand->getType());
+        if (operandType && (operandType.getElementType().isInteger(8) ||
+                            operandType.getElementType().isInteger(16)))
+          *operand =
+              tosa::tosaCastTensorToType(
+                  rewriter, *operand, operandType.clone(rewriter.getI32Type()))
+                  .value();
+      }
     }
+
+    // Keep the existing i32 computation for smaller integer outputs.
+    Type rhsAlphaMulElemType =
+        (isa<FloatType>(outElemTy) || outElemTy.isInteger(64))
+            ? outElemTy
+            : rewriter.getI32Type();
 
     // if right is scalar, rhgType==None, which need to be manually cast to
     // TensorType else right is tensor, rhsType==tensor<i32/i64/f32>
+    auto rhsType = dyn_cast<TensorType>(rhs.getType());
     Value rhsAsTensor;
     if (!rhsType) {
       if (failed(torchScalarToTosaTensor(rewriter, op, op.getOther(),
@@ -1180,7 +1424,6 @@ public:
                 rewriter, rhs,
                 RankedTensorType::get(rhsType.getShape(), rhsAlphaMulElemType))
                 .value();
-        // reinitialize right value type to tensor<i32/f32>
         rhsType = dyn_cast<TensorType>(rhs.getType());
       }
     }
@@ -1192,8 +1435,7 @@ public:
 
     auto rhsTensorType = dyn_cast<TensorType>(rhsTensor.getType());
 
-    // Handle scalar value alpha.
-    // It should be either f32/i32
+    // Materialize alpha using the multiplication element type.
     Value alphaTensor;
     if (failed(torchAlphaToTosaTensor(rewriter, op.getOperation(),
                                       op.getAlpha(), alphaTensor,
@@ -1210,24 +1452,6 @@ public:
 
     auto mulAlphaOp = tosa::createMulOpAndCast(
         rewriter, op, rhsTensorType, rhsTensor, alphaTensor, /*shift=*/0);
-
-    if (outElemTy.isInteger(64)) {
-      // Tosa doesn't support 64-bit elementwise addition and subtraction.
-      // if outElemTy tensor<i64>, mulTensor must be tensor<i32>,
-      //    left value could be tensor<f32/i32/i64> type, cast left value to
-      //    tensor<i32> type
-      auto addOrSubi64Op = tosa::createBinaryOpAndCast<TosaOpT>(
-          rewriter, op,
-          RankedTensorType::get(outType.getShape(), rhsAlphaMulElemType), lhs,
-          mulAlphaOp);
-
-      // cast tensor<i32> back to tensor<i64>
-      auto result =
-          tosa::tosaCastTensorToType(rewriter, addOrSubi64Op, outType).value();
-      rewriter.replaceOp(op, result);
-
-      return success();
-    }
 
     auto binaryOp = tosa::createBinaryOpAndCast<TosaOpT>(rewriter, op, outType,
                                                          lhs, mulAlphaOp);
@@ -1350,6 +1574,23 @@ public:
         } else {
           lhs = tosa::tosaCastTensorToType(rewriter, lhs, rhsTensorTy).value();
         }
+      }
+    }
+
+    // TOSA equal op doesn't support i1 inputs. Use logical ops for bool
+    // tensors. Inequality is XOR. Equality is the negation of inequality.
+    if constexpr (std::is_same_v<TosaOpT, tosa::EqualOp>) {
+      if (tosa::isI1Type(lhs.getType()) &&
+          tosa::isI1Type(rhsTensor.getType())) {
+        auto different = tosa::LogicalXorOp::create(rewriter, op.getLoc(),
+                                                    resultTy, lhs, rhsTensor);
+        if constexpr (std::is_same_v<AtenOpT, AtenNeTensorOp>) {
+          rewriter.replaceOp(op, different.getResult());
+        } else {
+          rewriter.replaceOpWithNewOp<tosa::LogicalNotOp>(
+              op, resultTy, different.getResult());
+        }
+        return success();
       }
     }
 
@@ -1505,6 +1746,19 @@ Value truncFloatDiv(PatternRewriter &rewriter, Operation *op,
   return truncFloatDivWithDivResult(rewriter, op, outType, divResult).value();
 }
 
+// tosa.intdiv only legalizes i32 and i64 element types. Pick the element type
+// used for the trunc-divide and its floor/sign correction arithmetic: keep i64
+// inputs in i64 so that neither the divide nor the `input * divisor` products
+// overflow (a large i64 divisor otherwise wraps in i32 and yields a wrong
+// quotient), and widen narrower integer types to i32 as before.
+static RankedTensorType getIntDivComputeType(TensorType outType,
+                                             PatternRewriter &rewriter) {
+  Type computeElemTy = outType.getElementType().isInteger(64)
+                           ? rewriter.getIntegerType(64)
+                           : rewriter.getIntegerType(32);
+  return RankedTensorType::get(outType.getShape(), computeElemTy);
+}
+
 // Function to perform division with floor rounding mode (rounding result
 // down) for integer type inputs.
 std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
@@ -1517,18 +1771,21 @@ std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
   if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), lhs, rhs).failed())
     return std::nullopt;
 
-  // TOSA IntDiv requires inputs to be i32
-  auto i32Type =
-      RankedTensorType::get(outType.getShape(), rewriter.getIntegerType(32));
-  lhs = tosa::tosaCastTensorToType(rewriter, lhs, i32Type).value();
-  rhs = tosa::tosaCastTensorToType(rewriter, rhs, i32Type).value();
+  auto computeType = getIntDivComputeType(outType, rewriter);
+  lhs = tosa::tosaCastTensorToType(rewriter, lhs, computeType).value();
+  rhs = tosa::tosaCastTensorToType(rewriter, rhs, computeType).value();
 
   auto intDivOp =
-      tosa::IntDivOp::create(rewriter, op->getLoc(), i32Type, lhs, rhs);
+      tosa::IntDivOp::create(rewriter, op->getLoc(), computeType, lhs, rhs);
 
-  auto zero = tosa::getConstTensor<int32_t>(rewriter, op, 0, {}).value();
-
-  auto one = tosa::getConstTensor<int32_t>(rewriter, op, 1, {}).value();
+  Value zero, one;
+  if (computeType.getElementType().isInteger(64)) {
+    zero = tosa::getConstTensor<int64_t>(rewriter, op, 0, {}).value();
+    one = tosa::getConstTensor<int64_t>(rewriter, op, 1, {}).value();
+  } else {
+    zero = tosa::getConstTensor<int32_t>(rewriter, op, 0, {}).value();
+    one = tosa::getConstTensor<int32_t>(rewriter, op, 1, {}).value();
+  }
 
   if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), lhs, one).failed() ||
       mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), lhs, zero).failed())
@@ -1537,14 +1794,14 @@ std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
   auto boolType =
       RankedTensorType::get(outType.getShape(), rewriter.getIntegerType(1));
 
-  auto lhsMulRhs = tosa::createMulOpAndCast(rewriter, op, i32Type, lhs, rhs,
+  auto lhsMulRhs = tosa::createMulOpAndCast(rewriter, op, computeType, lhs, rhs,
                                             /*shift=*/0);
 
   auto lhsRhsDifferentSign = tosa::GreaterOp::create(rewriter, op->getLoc(),
                                                      boolType, zero, lhsMulRhs);
 
-  auto truncMulRhs = tosa::createMulOpAndCast(rewriter, op, i32Type, intDivOp,
-                                              rhs, /*shift=*/0);
+  auto truncMulRhs = tosa::createMulOpAndCast(rewriter, op, computeType,
+                                              intDivOp, rhs, /*shift=*/0);
 
   auto truncMulRhsEqualLhs =
       tosa::EqualOp::create(rewriter, op->getLoc(), boolType, truncMulRhs, lhs);
@@ -1553,14 +1810,14 @@ std::optional<Value> floorIntDiv(PatternRewriter &rewriter, Operation *op,
       rewriter, op->getLoc(), boolType, truncMulRhsEqualLhs);
 
   auto truncMinusOne =
-      tosa::SubOp::create(rewriter, op->getLoc(), i32Type, intDivOp, one);
+      tosa::SubOp::create(rewriter, op->getLoc(), computeType, intDivOp, one);
 
   auto cond =
       tosa::LogicalAndOp::create(rewriter, op->getLoc(), boolType,
                                  lhsRhsDifferentSign, truncMulRhsNotEqualLhs);
 
-  auto selectOp = tosa::SelectOp::create(rewriter, op->getLoc(), i32Type, cond,
-                                         truncMinusOne, intDivOp);
+  auto selectOp = tosa::SelectOp::create(rewriter, op->getLoc(), computeType,
+                                         cond, truncMinusOne, intDivOp);
 
   Value result =
       tosa::tosaCastTensorToType(rewriter, selectOp, outType).value();
@@ -1590,10 +1847,41 @@ public:
       return rewriter.notifyMatchFailure(
           op, "Only floating-point or integer datatype legalization supported");
 
+    auto outType = cast<TensorType>(
+        OpConversionPattern<AtenOpT>::getTypeConverter()->convertType(
+            op.getType()));
+    bool isFloatResult = isa<mlir::FloatType>(outType.getElementType());
+
+    // Casts follow the signedness of the torch dtypes, so that unsigned values
+    // are zero-extended.
+    auto isUnsignedDtype = [](Value value) {
+      auto tensorType = dyn_cast<ValueTensorType>(value.getType());
+      return tensorType && tensorType.hasDtype() &&
+             tensorType.getDtype().isUnsignedInteger();
+    };
+    bool lhsUnsigned = isUnsignedDtype(op.getSelf());
+    bool rhsUnsigned = rhsTy && isUnsignedDtype(op.getOther());
+    bool resultUnsigned = isUnsignedDtype(op.getResult());
+
+    // tosa.intdiv divides as signed, so an unsigned result must be narrower
+    // than the compute type.
+    auto computeType = getIntDivComputeType(outType, rewriter);
+    if (!isFloatResult && resultUnsigned &&
+        outType.getElementTypeBitWidth() >=
+            computeType.getElementTypeBitWidth())
+      return rewriter.notifyMatchFailure(
+          op, "unimplemented: unsigned result as wide as the integer "
+              "division compute type");
+
+    // A scalar rhs is a signed i64 or f64 value. It is materialized in the
+    // float result type, or in i64 for an integer result, so that the
+    // conversion to the result dtype below wraps it as PyTorch does.
     Value rhsAsTensor;
     if (!rhsTy) {
+      Type scalarElemTy =
+          isFloatResult ? outType.getElementType() : rewriter.getI64Type();
       if (failed(torchScalarToTosaTensor(rewriter, op, op.getOther(),
-                                         rhsAsTensor, lhsElemTy, {})))
+                                         rhsAsTensor, scalarElemTy, {})))
         return rewriter.notifyMatchFailure(
             op, "Currently only scalar constants are supported for "
                 "conversion in TOSA operation");
@@ -1603,10 +1891,6 @@ public:
             .failed())
       return rewriter.notifyMatchFailure(
           op, "Failed to equalize ranks among operands and result");
-
-    auto outType = cast<TensorType>(
-        OpConversionPattern<AtenOpT>::getTypeConverter()->convertType(
-            op.getType()));
 
     // Get rounding mode for aten.div.Tensor_mode
     std::string roundMode;
@@ -1618,12 +1902,15 @@ public:
     }
 
     Value result;
-    if (isa<mlir::FloatType>(outType.getElementType())) {
+    if (isFloatResult) {
+      lhs = tosa::tosaCastTensorToType(rewriter, lhs, outType, lhsUnsigned)
+                .value();
       // The input to the reciprocal is an integer sometimes, and we may need
       // to promote it to a floating point. Per TOSA specification, the input
       // types can only be floating point for tosa::ReciprocalOp.
       rhsTensor =
-          tosa::tosaCastTensorToType(rewriter, rhsTensor, outType).value();
+          tosa::tosaCastTensorToType(rewriter, rhsTensor, outType, rhsUnsigned)
+              .value();
       auto rhsRcp = tosa::ReciprocalOp::create(rewriter, op->getLoc(),
                                                rhsTensor.getType(), rhsTensor);
 
@@ -1648,24 +1935,48 @@ public:
         result = divResult.getResult();
       }
     } else {
-      if (roundMode.compare("floor") == 0) {
+      // PyTorch converts the operands to the result dtype before it divides.
+      // An operand narrower than the result keeps its value when it is widened
+      // with its own signedness. A wider operand, or a scalar, wraps to the
+      // result dtype and is then widened with the signedness of the result.
+      unsigned outWidth = outType.getElementTypeBitWidth();
+      auto castToComputeType = [&](Value operand, bool operandUnsigned) {
+        auto operandType = cast<TensorType>(operand.getType());
+        unsigned operandWidth = operandType.getElementTypeBitWidth();
+        if (operandWidth < outWidth)
+          return tosa::tosaCastTensorToType(rewriter, operand, computeType,
+                                            operandUnsigned)
+              .value();
+        // TOSA casts i64 only to i32, so an i64 operand is wrapped to a
+        // narrower result dtype in two casts: i64 to i32, then i32 to the
+        // result dtype. Both keep the low bits, so the value is unchanged.
+        Value wrapped = operand;
+        if (operandWidth > 32 && outWidth < 32)
+          wrapped = tosa::tosaCastTensorToType(
+                        rewriter, operand,
+                        operandType.clone(rewriter.getIntegerType(32)))
+                        .value();
+        wrapped =
+            tosa::tosaCastTensorToType(rewriter, wrapped, outType).value();
+        return tosa::tosaCastTensorToType(rewriter, wrapped, computeType,
+                                          resultUnsigned)
+            .value();
+      };
+      lhs = castToComputeType(lhs, lhsUnsigned);
+      rhsTensor = castToComputeType(rhsTensor, rhsUnsigned);
+
+      if (roundMode.compare("floor") == 0 && !resultUnsigned) {
         // "floor": rounds the results of the division down. Equivalent to floor
         // division in Python (the // operator).
         result = floorIntDiv(rewriter, op, outType, lhs, rhsTensor).value();
       } else {
         // "trunc": rounds the results of the division towards zero. Equivalent
-        // to C-style integer division.
+        // to C-style integer division. Floor division of unsigned values is
+        // the same.
         // None: no rounding mode.
 
-        // TOSA IntDiv requires inputs to be i32
-        auto i32Type = RankedTensorType::get(outType.getShape(),
-                                             rewriter.getIntegerType(32));
-        lhs = tosa::tosaCastTensorToType(rewriter, lhs, i32Type).value();
-        rhsTensor =
-            tosa::tosaCastTensorToType(rewriter, rhsTensor, i32Type).value();
-
-        auto intDivOp = tosa::IntDivOp::create(rewriter, op->getLoc(), i32Type,
-                                               lhs, rhsTensor);
+        auto intDivOp = tosa::IntDivOp::create(rewriter, op->getLoc(),
+                                               computeType, lhs, rhsTensor);
 
         result =
             tosa::tosaCastTensorToType(rewriter, intDivOp, outType).value();
@@ -1684,6 +1995,17 @@ class ConvertAtenOp : public TorchToTosaOpConversionPattern<AtenOpT> {
 public:
   using TorchToTosaOpConversionPattern<AtenOpT>::TorchToTosaOpConversionPattern;
   using OpAdaptor = typename AtenOpT::Adaptor;
+
+  bool canHandleZeroDimInputs(AtenOpT, OpAdaptor adaptor,
+                              const TypeConverter *) const override {
+    if constexpr (std::is_same_v<AtenOpT, AtenScatterAddOp>) {
+      // An empty index is unused: the lowering returns self directly.
+      auto indexType = dyn_cast<RankedTensorType>(adaptor.getIndex().getType());
+      return indexType && indexType.hasStaticShape() &&
+             indexType.getNumElements() == 0;
+    }
+    return false;
+  }
 
   LogicalResult
   matchAndRewriteImpl(AtenOpT op, OpAdaptor adaptor,
@@ -1863,13 +2185,27 @@ public:
     // TOSA ReduceAll and ReduceAny ops only accept bool input
     if constexpr (std::is_same<AtenOpT, AtenAllDimOp>() ||
                   std::is_same<AtenOpT, AtenAnyDimOp>() ||
+                  std::is_same<AtenOpT, AtenAnyDimsOp>() ||
                   std::is_same<AtenOpT, AtenAllOp>() ||
                   std::is_same<AtenOpT, AtenAnyOp>()) {
-      self = tosa::tosaCastTensorToType(
-                 rewriter, self,
-                 RankedTensorType::get(selfTy.getShape(),
-                                       rewriter.getIntegerType(1)))
-                 .value();
+      if (!selfElemTy.isInteger(1)) {
+        Value zeroValue = llvm::isa<FloatType>(selfElemTy)
+                              ? *tosa::getConstTensor<float>(rewriter, op, 0.0f,
+                                                             {}, selfElemTy)
+                              : *tosa::getConstTensor<int64_t>(rewriter, op, 0,
+                                                               {}, selfElemTy);
+        if (tosa::EqualizeRanks(rewriter, op->getLoc(), self, zeroValue)
+                .failed())
+          return rewriter.notifyMatchFailure(
+              op, "failed to broadcast zero for boolean conversion");
+
+        auto boolTy = RankedTensorType::get(selfTy.getShape(),
+                                            rewriter.getIntegerType(1));
+        Value isZero = tosa::EqualOp::create(rewriter, op->getLoc(), boolTy,
+                                             self, zeroValue);
+        self =
+            tosa::LogicalNotOp::create(rewriter, op->getLoc(), boolTy, isZero);
+      }
     }
 
     // Handle dtype output and bool elem type for ReduceSum and ReduceProd ops
@@ -2021,6 +2357,70 @@ class ConvertAtenOneDimReductionOp
   }
 };
 
+// Unlike the other list-dimension reductions, aten.any.dims distinguishes
+// dim=None (reduce all dimensions) from an explicit empty list (no reduction).
+class ConvertAtenAnyDimsOp
+    : public ConvertAtenReductionOp<AtenAnyDimsOp,
+                                    mlir::tosa::convertReduceAnyOp> {
+public:
+  using ConvertAtenReductionOp<
+      AtenAnyDimsOp, mlir::tosa::convertReduceAnyOp>::ConvertAtenReductionOp;
+  using OpAdaptor = AtenAnyDimsOp::Adaptor;
+
+  LogicalResult readReduceDimsAndKeepDims(AtenAnyDimsOp op, OpAdaptor adaptor,
+                                          ConversionPatternRewriter &rewriter,
+                                          ElementsAttr &reduceDimsAttr,
+                                          bool &keepDims) const override {
+    int64_t inputRank =
+        cast<RankedTensorType>(adaptor.getSelf().getType()).getRank();
+
+    SmallVector<int64_t> reduceDims;
+    if (isa<Torch::NoneType>(op.getDim().getType())) {
+      for (int64_t i = 0; i < inputRank; ++i)
+        reduceDims.push_back(i);
+    } else if (!matchPattern(op.getDim(),
+                             m_TorchListOfConstantInts(reduceDims))) {
+      return rewriter.notifyMatchFailure(op,
+                                         "non-const dim parameter unsupported");
+    }
+
+    if (inputRank == 0) {
+      if (reduceDims.size() > 1)
+        return rewriter.notifyMatchFailure(
+            op, "scalar reduce dim appears multiple times");
+      if (!reduceDims.empty() && reduceDims.front() != 0 &&
+          reduceDims.front() != -1)
+        return rewriter.notifyMatchFailure(
+            op, "scalar reduce dim is statically invalid");
+      reduceDims.clear();
+    }
+
+    for (auto dim : llvm::enumerate(reduceDims)) {
+      dim.value() = toPositiveDim(dim.value(), inputRank);
+      if (!isValidDim(dim.value(), inputRank))
+        return rewriter.notifyMatchFailure(op,
+                                           "reduce dim is statically invalid");
+      for (size_t previous = 0; previous < dim.index(); ++previous) {
+        if (reduceDims[previous] == dim.value())
+          return rewriter.notifyMatchFailure(
+              op, "reduce dim appears multiple times");
+      }
+    }
+
+    auto reduceDimsType = RankedTensorType::get(
+        {static_cast<int64_t>(reduceDims.size())}, rewriter.getI64Type());
+    reduceDimsAttr =
+        DenseIntElementsAttr::get(reduceDimsType, llvm::ArrayRef(reduceDims));
+
+    keepDims = false;
+    if (!matchPattern(op.getKeepdim(), m_TorchConstantBool(&keepDims)))
+      return rewriter.notifyMatchFailure(
+          op, "non-const keepdim parameter unsupported");
+
+    return success();
+  }
+};
+
 // This reduction op legalization template handles op variants that reduce all
 // dims does not keep dims.
 template <typename AtenOpT, ReductionConvFunc ConversionFuncT>
@@ -2149,6 +2549,484 @@ LogicalResult ConvertAtenOp<AtenArgmaxOp>::matchAndRewriteImpl(
     return castToInt64(buildArgmax(reduceDim, self));
   }
 
+  return success();
+}
+
+struct SortSelectionResult {
+  Value values;
+  Value indices;
+};
+
+// Lower sort/top-k with repeated selection. selectionCount is k for the
+// recognized top-k prefix slices and dimSize for a full sort:
+// 1. Transpose dim to the last axis and reshape to
+//    [outerSize, dimSize, 1], where outerSize is the product of the other
+//    dimensions.
+// 2. Build the NaN/non-NaN masks once and carry a selected-position mask
+//    across iterations.
+// 3. On each iteration, use argmax over unselected numeric candidates
+//    (negated for ascending order). Select NaNs before numeric values for
+//    descending order and after them for ascending order, gather the chosen
+//    value from the original input, and mark its index selected.
+// 4. Concatenate the selected values and indices, reshape them, and transpose
+//    them back to the original dimension order.
+// Example: [2, 3, 4], dim = 1, k = 2 becomes [2, 4, 3], then [8, 3, 1].
+// Two iterations produce [8, 2, 1], which is reshaped to [2, 4, 2] and
+// transposed back to [2, 2, 4]. Runtime is
+// O(outerSize * dimSize * selectionCount), and generated IR size is
+// O(selectionCount).
+// Preconditions are validated by the conversion pattern before any TOSA IR is
+// emitted: self has a static ranked floating-point type, dim is valid, and
+// selectionCount is in [1, dimSize].
+static FailureOr<SortSelectionResult> createSortByRepeatedSelection(
+    AtenSortOp op, Value self, RankedTensorType valuesResultTy,
+    RankedTensorType indicesResultTy, int64_t dim, int64_t selectionCount,
+    bool descending, ConversionPatternRewriter &rewriter) {
+  Location loc = op.getLoc();
+  auto selfTy = cast<RankedTensorType>(self.getType());
+  int64_t rank = selfTy.getRank();
+  assert(rank > 0 && selfTy.hasStaticShape() &&
+         "repeated selection requires a non-scalar static shape");
+  assert(isValidDim(dim, rank) && "repeated selection requires a valid dim");
+
+  Type elementTy = selfTy.getElementType();
+  SmallVector<int64_t> inputShape = makeShapeTorchCompatible(selfTy.getShape());
+  int64_t dimSize = inputShape[dim];
+  assert(selectionCount > 0 && selectionCount <= dimSize &&
+         "selectionCount must be in [1, dimSize]");
+
+  SmallVector<int32_t> toSelectionOrder;
+  toSelectionOrder.reserve(rank);
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i != dim)
+      toSelectionOrder.push_back(i);
+  }
+  toSelectionOrder.push_back(dim);
+
+  SmallVector<int32_t> toOriginalOrder(rank);
+  for (auto permutation : llvm::enumerate(toSelectionOrder))
+    toOriginalOrder[permutation.value()] = permutation.index();
+
+  SmallVector<int64_t> selectionOrderShape =
+      permuteShape(inputShape, toSelectionOrder);
+  Value orderedSelf = self;
+  if (dim != rank - 1) {
+    auto orderedTy = RankedTensorType::get(
+        makeShapeLLVMCompatible(selectionOrderShape), elementTy);
+    orderedSelf = tosa::TransposeOp::create(
+        rewriter, loc, orderedTy, self,
+        rewriter.getDenseI32ArrayAttr(toSelectionOrder));
+  }
+
+  int64_t outerSize = 1;
+  for (int64_t i = 0; i < rank - 1; ++i)
+    outerSize *= selectionOrderShape[i];
+  SmallVector<int64_t> nkcShape = {outerSize, dimSize, 1};
+  auto nkcTy =
+      RankedTensorType::get(makeShapeLLVMCompatible(nkcShape), elementTy);
+  Value originalReshaped =
+      tosa::ReshapeOp::create(rewriter, loc, nkcTy, orderedSelf,
+                              tosa::getTosaConstShape(rewriter, loc, nkcShape));
+
+  SmallVector<int64_t> gatheredShape = {outerSize, 1, 1};
+  auto gatheredTy =
+      RankedTensorType::get(makeShapeLLVMCompatible(gatheredShape), elementTy);
+  auto selectedIndexTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(SmallVector<int64_t>{outerSize, 1}),
+      rewriter.getI32Type());
+  auto reshapedIndexTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(gatheredShape), rewriter.getI32Type());
+  auto selectedMaskTy = RankedTensorType::get(makeShapeLLVMCompatible(nkcShape),
+                                              rewriter.getI8Type());
+  auto selectedMaskI32Ty = RankedTensorType::get(
+      makeShapeLLVMCompatible(nkcShape), rewriter.getI32Type());
+  auto gatheredMaskTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(gatheredShape), rewriter.getI8Type());
+  auto selectedIndexMaskTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(SmallVector<int64_t>{outerSize, 1}),
+      rewriter.getI8Type());
+  auto selectedIndexMaskI32Ty = RankedTensorType::get(
+      makeShapeLLVMCompatible(SmallVector<int64_t>{outerSize, 1}),
+      rewriter.getI32Type());
+  auto selectedMaskBoolTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(nkcShape), rewriter.getI1Type());
+  auto selectedIndexBoolTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(SmallVector<int64_t>{outerSize, 1}),
+      rewriter.getI1Type());
+
+  APFloat sentinelValue =
+      APFloat::getInf(cast<FloatType>(elementTy).getFloatSemantics(),
+                      /*negative=*/descending);
+  auto sentinelFullAttr =
+      DenseElementsAttr::get(nkcTy, FloatAttr::get(elementTy, sentinelValue));
+  Value sentinelFull =
+      tosa::ConstOp::create(rewriter, loc, nkcTy, sentinelFullAttr);
+
+  auto getI8Splat = [&](RankedTensorType type, int8_t value) -> Value {
+    return tosa::ConstOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(
+            type, rewriter.getIntegerAttr(rewriter.getI8Type(), value)));
+  };
+  auto getI32Splat = [&](RankedTensorType type, int32_t value) -> Value {
+    return tosa::ConstOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(
+            type, rewriter.getIntegerAttr(rewriter.getI32Type(), value)));
+  };
+
+  Value zeroMask = getI8Splat(selectedMaskTy, 0);
+  Value oneMask = getI8Splat(selectedMaskTy, 1);
+  Value oneGatheredMask = getI8Splat(gatheredMaskTy, 1);
+  Value zeroMaskI32 = getI32Splat(selectedMaskI32Ty, 0);
+  Value oneIndexMaskI32 = getI32Splat(selectedIndexMaskI32Ty, 1);
+  Value selectedMask = zeroMask;
+
+  Value nonNan = tosa::EqualOp::create(rewriter, loc, selectedMaskBoolTy,
+                                       originalReshaped, originalReshaped);
+  Value nanMask =
+      tosa::LogicalNotOp::create(rewriter, loc, selectedMaskBoolTy, nonNan);
+
+  auto gatherScoreIsOne = [&](Value score, Value index) -> FailureOr<Value> {
+    auto gatheredScore =
+        tosa::createGatherOp(rewriter, loc, gatheredMaskTy, score, index);
+    if (!gatheredScore)
+      return rewriter.notifyMatchFailure(
+          op, "expected ranked tensor score for gather");
+    Value gatheredScoreReshaped = tosa::ReshapeOp::create(
+        rewriter, loc, selectedIndexMaskTy, *gatheredScore,
+        tosa::getTosaConstShape(rewriter, loc,
+                                SmallVector<int64_t>{outerSize, 1}));
+    Value gatheredScoreI32 = tosa::CastOp::create(
+        rewriter, loc, selectedIndexMaskI32Ty, gatheredScoreReshaped);
+    return tosa::EqualOp::create(rewriter, loc, selectedIndexBoolTy,
+                                 gatheredScoreI32, oneIndexMaskI32)
+        .getResult();
+  };
+
+  SmallVector<Value> selectedValues;
+  SmallVector<Value> selectedIndices;
+  selectedValues.reserve(selectionCount);
+  selectedIndices.reserve(selectionCount);
+
+  for (int64_t i = 0; i < selectionCount; ++i) {
+    Value selectedMaskI32 =
+        tosa::CastOp::create(rewriter, loc, selectedMaskI32Ty, selectedMask);
+    Value unselected = tosa::EqualOp::create(rewriter, loc, selectedMaskBoolTy,
+                                             selectedMaskI32, zeroMaskI32);
+    Value unselectedNumeric = tosa::LogicalAndOp::create(
+        rewriter, loc, selectedMaskBoolTy, unselected, nonNan);
+    Value unselectedNan = tosa::LogicalAndOp::create(
+        rewriter, loc, selectedMaskBoolTy, unselected, nanMask);
+
+    Value numericScore = tosa::SelectOp::create(
+        rewriter, loc, selectedMaskTy, unselectedNumeric, oneMask, zeroMask);
+    Value numericFallbackIndex =
+        tosa::ArgMaxOp::create(
+            rewriter, loc, selectedIndexTy, numericScore,
+            rewriter.getI32IntegerAttr(1),
+            tosa::NanPropagationModeAttr::get(
+                rewriter.getContext(), tosa::NanPropagationMode::PROPAGATE))
+            .getResult();
+    auto hasUnselectedNumeric =
+        gatherScoreIsOne(numericScore, numericFallbackIndex);
+    if (failed(hasUnselectedNumeric))
+      return failure();
+
+    Value nanScore = tosa::SelectOp::create(rewriter, loc, selectedMaskTy,
+                                            unselectedNan, oneMask, zeroMask);
+    Value nanIndex =
+        tosa::ArgMaxOp::create(
+            rewriter, loc, selectedIndexTy, nanScore,
+            rewriter.getI32IntegerAttr(1),
+            tosa::NanPropagationModeAttr::get(
+                rewriter.getContext(), tosa::NanPropagationMode::PROPAGATE))
+            .getResult();
+    auto hasUnselectedNan = gatherScoreIsOne(nanScore, nanIndex);
+    if (failed(hasUnselectedNan))
+      return failure();
+
+    Value argmaxInput =
+        tosa::SelectOp::create(rewriter, loc, nkcTy, unselectedNumeric,
+                               originalReshaped, sentinelFull);
+    if (!descending)
+      argmaxInput = tosa::NegateOp::create(rewriter, loc, nkcTy, argmaxInput);
+    argmaxInput = tosa::legalizeArgMaxInputType(rewriter, op, argmaxInput);
+
+    Value numericIndex =
+        tosa::ArgMaxOp::create(
+            rewriter, loc, selectedIndexTy, argmaxInput,
+            rewriter.getI32IntegerAttr(1),
+            tosa::NanPropagationModeAttr::get(
+                rewriter.getContext(), tosa::NanPropagationMode::PROPAGATE))
+            .getResult();
+    auto numericIndexIsValid = gatherScoreIsOne(numericScore, numericIndex);
+    if (failed(numericIndexIsValid))
+      return failure();
+    Value selectedNumericIndex = tosa::SelectOp::create(
+        rewriter, loc, selectedIndexTy, *numericIndexIsValid, numericIndex,
+        numericFallbackIndex);
+    Value selectedIndex =
+        descending ? tosa::SelectOp::create(rewriter, loc, selectedIndexTy,
+                                            *hasUnselectedNan, nanIndex,
+                                            selectedNumericIndex)
+                   : tosa::SelectOp::create(rewriter, loc, selectedIndexTy,
+                                            *hasUnselectedNumeric,
+                                            selectedNumericIndex, nanIndex);
+    auto selectedValue = tosa::createGatherOp(rewriter, loc, gatheredTy,
+                                              originalReshaped, selectedIndex);
+    if (!selectedValue)
+      return rewriter.notifyMatchFailure(
+          op, "expected ranked tensor input for gather");
+    selectedValues.push_back(*selectedValue);
+    selectedIndices.push_back(tosa::ReshapeOp::create(
+        rewriter, loc, reshapedIndexTy, selectedIndex,
+        tosa::getTosaConstShape(rewriter, loc, gatheredShape)));
+
+    if (i + 1 < selectionCount) {
+      selectedMask =
+          tosa::ScatterOp::create(rewriter, loc, selectedMaskTy, selectedMask,
+                                  selectedIndex, oneGatheredMask);
+    }
+  }
+
+  auto concatValuesTy =
+      RankedTensorType::get(makeShapeLLVMCompatible(SmallVector<int64_t>{
+                                outerSize, selectionCount, 1}),
+                            elementTy);
+  auto concatIndicesTy =
+      RankedTensorType::get(makeShapeLLVMCompatible(SmallVector<int64_t>{
+                                outerSize, selectionCount, 1}),
+                            rewriter.getI32Type());
+  Value concatValues = selectionCount == 1
+                           ? selectedValues.front()
+                           : tosa::ConcatOp::create(
+                                 rewriter, loc, concatValuesTy, selectedValues,
+                                 rewriter.getI32IntegerAttr(1));
+  Value concatIndices =
+      selectionCount == 1
+          ? selectedIndices.front()
+          : tosa::ConcatOp::create(rewriter, loc, concatIndicesTy,
+                                   selectedIndices,
+                                   rewriter.getI32IntegerAttr(1));
+
+  SmallVector<int64_t> selectionOrderOutShape = selectionOrderShape;
+  selectionOrderOutShape.back() = selectionCount;
+  auto orderedValuesTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(selectionOrderOutShape), elementTy);
+  auto orderedIndicesI32Ty = RankedTensorType::get(
+      makeShapeLLVMCompatible(selectionOrderOutShape), rewriter.getI32Type());
+  Value orderedValues = tosa::ReshapeOp::create(
+      rewriter, loc, orderedValuesTy, concatValues,
+      tosa::getTosaConstShape(rewriter, loc, selectionOrderOutShape));
+  Value orderedIndices = tosa::ReshapeOp::create(
+      rewriter, loc, orderedIndicesI32Ty, concatIndices,
+      tosa::getTosaConstShape(rewriter, loc, selectionOrderOutShape));
+
+  SmallVector<int64_t> outputShape = inputShape;
+  outputShape[dim] = selectionCount;
+  auto valuesOutTy =
+      RankedTensorType::get(makeShapeLLVMCompatible(outputShape), elementTy);
+  auto indicesI32OutTy = RankedTensorType::get(
+      makeShapeLLVMCompatible(outputShape), rewriter.getI32Type());
+  Value values = orderedValues;
+  Value indices = orderedIndices;
+  if (dim != rank - 1) {
+    values = tosa::TransposeOp::create(
+        rewriter, loc, valuesOutTy, orderedValues,
+        rewriter.getDenseI32ArrayAttr(toOriginalOrder));
+    indices = tosa::TransposeOp::create(
+        rewriter, loc, indicesI32OutTy, orderedIndices,
+        rewriter.getDenseI32ArrayAttr(toOriginalOrder));
+  }
+
+  if (values.getType() != valuesResultTy)
+    values = tensor::CastOp::create(rewriter, loc, valuesResultTy, values);
+
+  if (indicesResultTy.getElementType().isInteger(64))
+    indices = tosa::CastOp::create(rewriter, loc, indicesResultTy, indices);
+  else if (indices.getType() != indicesResultTy)
+    indices = tensor::CastOp::create(rewriter, loc, indicesResultTy, indices);
+
+  return SortSelectionResult{values, indices};
+}
+
+template <>
+LogicalResult ConvertAtenOp<AtenSortOp>::matchAndRewriteImpl(
+    AtenSortOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  Location loc = op.getLoc();
+  Value self = adaptor.getSelf();
+  auto selfTy = dyn_cast<RankedTensorType>(self.getType());
+  if (!selfTy || !selfTy.hasStaticShape())
+    return rewriter.notifyMatchFailure(
+        op, "only ranked tensor types with static shape are supported");
+
+  int64_t dim;
+  if (!matchPattern(op.getDim(), m_TorchConstantInt(&dim)))
+    return rewriter.notifyMatchFailure(
+        op, "unimplemented: only constant dim value is supported");
+
+  auto sortValuesResultTy = dyn_cast<RankedTensorType>(
+      getTypeConverter()->convertType(op.getResult(0).getType()));
+  auto sortIndicesResultTy = dyn_cast<RankedTensorType>(
+      getTypeConverter()->convertType(op.getResult(1).getType()));
+  if (!sortValuesResultTy || !sortIndicesResultTy)
+    return rewriter.notifyMatchFailure(op,
+                                       "expected ranked tensor result types");
+
+  int64_t rank = selfTy.getRank();
+  if (rank == 0) {
+    if (dim != 0 && dim != -1)
+      return rewriter.notifyMatchFailure(op, "scalar sort dim is invalid");
+
+    Value values = self;
+    if (values.getType() != sortValuesResultTy)
+      values =
+          tensor::CastOp::create(rewriter, loc, sortValuesResultTy, values);
+
+    Value indices = tosa::getConstTensor<int32_t>(rewriter, op, 0, {}).value();
+    if (sortIndicesResultTy.getElementType().isInteger(64))
+      indices =
+          tosa::CastOp::create(rewriter, loc, sortIndicesResultTy, indices);
+    else if (indices.getType() != sortIndicesResultTy)
+      indices =
+          tensor::CastOp::create(rewriter, loc, sortIndicesResultTy, indices);
+    rewriter.replaceOp(op, {values, indices});
+    return success();
+  }
+
+  Type elementTy = selfTy.getElementType();
+  if (!elementTy.isF32() && !elementTy.isF16() && !elementTy.isBF16())
+    return rewriter.notifyMatchFailure(
+        op, "only f32, f16, and bf16 element types are supported");
+
+  bool descending;
+  if (!matchPattern(op.getDescending(), m_TorchConstantBool(&descending)))
+    return rewriter.notifyMatchFailure(
+        op, "unimplemented: only constant descending value is supported");
+
+  dim = toPositiveDim(dim, rank);
+  if (!isValidDim(dim, rank))
+    return rewriter.notifyMatchFailure(op, "dim is statically invalid");
+
+  SmallVector<int64_t> inputShape = makeShapeTorchCompatible(selfTy.getShape());
+  int64_t dimSize = inputShape[dim];
+  if (dimSize <= 0)
+    return rewriter.notifyMatchFailure(
+        op, "TOSA sort/topk lowering requires a statically non-empty "
+            "dimension");
+  if (dimSize > std::numeric_limits<int32_t>::max())
+    return rewriter.notifyMatchFailure(
+        op, "sort/topk dimension must fit in i32 indices");
+
+  // This lowering emits one full-dimension selection step per result element.
+  // Cap the count to bound both generated IR size and runtime work.
+  constexpr int64_t kMaxTosaSortSelectionCount = 128;
+
+  struct PrefixSliceUsers {
+    AtenSliceTensorOp valuesSlice;
+    AtenSliceTensorOp indicesSlice;
+    int64_t k;
+  };
+
+  // Recognize the canonical aten.topk decomposition:
+  //   values, indices = aten.sort(self, dim, descending)
+  //   topValues = aten.slice.Tensor(values, dim, start=0, end=k, step=1)
+  //   topIndices = aten.slice.Tensor(indices, dim, start=0, end=k, step=1)
+  // After sorting, top-k is the first k elements along dim. Both sort results
+  // must therefore have exactly one slice user with the same constant k.
+  // Matching this pattern emits only k selections instead of a full sort.
+  auto getPrefixSliceUsers = [&]() -> std::optional<PrefixSliceUsers> {
+    if (!op.getResult(0).hasOneUse() || !op.getResult(1).hasOneUse())
+      return std::nullopt;
+    auto valuesSlice =
+        dyn_cast<AtenSliceTensorOp>(*op.getResult(0).user_begin());
+    auto indicesSlice =
+        dyn_cast<AtenSliceTensorOp>(*op.getResult(1).user_begin());
+    if (!valuesSlice || !indicesSlice)
+      return std::nullopt;
+
+    auto parsePrefixSlice = [&](AtenSliceTensorOp slice,
+                                int64_t &sliceK) -> bool {
+      int64_t sliceDim;
+      if (!matchPattern(slice.getDim(), m_TorchConstantInt(&sliceDim)))
+        return false;
+      sliceDim = toPositiveDim(sliceDim, rank);
+      if (sliceDim != dim)
+        return false;
+      int64_t start;
+      if (!matchPattern(slice.getStart(), m_TorchConstantInt(&start)) ||
+          start != 0)
+        return false;
+      int64_t step;
+      if (!matchPattern(slice.getStep(), m_TorchConstantInt(&step)) ||
+          step != 1)
+        return false;
+      if (!matchPattern(slice.getEnd(), m_TorchConstantInt(&sliceK)))
+        return false;
+      return sliceK >= 0 && sliceK <= dimSize;
+    };
+
+    int64_t valuesK;
+    int64_t indicesK;
+    if (!parsePrefixSlice(valuesSlice, valuesK) ||
+        !parsePrefixSlice(indicesSlice, indicesK) || valuesK != indicesK)
+      return std::nullopt;
+    return PrefixSliceUsers{valuesSlice, indicesSlice, valuesK};
+  };
+
+  std::optional<PrefixSliceUsers> topkPrefixSlices = getPrefixSliceUsers();
+  int64_t selectionCount = topkPrefixSlices ? topkPrefixSlices->k : dimSize;
+  if (selectionCount > kMaxTosaSortSelectionCount)
+    return rewriter.notifyMatchFailure(op, [&](Diagnostic &diag) {
+      diag << "TOSA sort/topk lowering supports at most "
+           << kMaxTosaSortSelectionCount << " selected elements";
+    });
+
+  RankedTensorType valuesResultTy = sortValuesResultTy;
+  RankedTensorType indicesResultTy = sortIndicesResultTy;
+  if (topkPrefixSlices) {
+    valuesResultTy = dyn_cast<RankedTensorType>(getTypeConverter()->convertType(
+        topkPrefixSlices->valuesSlice.getType()));
+    indicesResultTy =
+        dyn_cast<RankedTensorType>(getTypeConverter()->convertType(
+            topkPrefixSlices->indicesSlice.getType()));
+    if (!valuesResultTy || !indicesResultTy)
+      return rewriter.notifyMatchFailure(
+          op, "expected ranked tensor types for topk slice results");
+  }
+
+  if (topkPrefixSlices && selectionCount == 0) {
+    if (!valuesResultTy.hasStaticShape() || !indicesResultTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(
+          op, "topk with k=0 requires statically shaped slice results");
+    Value emptyValues =
+        tensor::EmptyOp::create(rewriter, loc, valuesResultTy.getShape(),
+                                valuesResultTy.getElementType());
+    Value emptyIndices =
+        tensor::EmptyOp::create(rewriter, loc, indicesResultTy.getShape(),
+                                indicesResultTy.getElementType());
+    rewriter.replaceOp(topkPrefixSlices->valuesSlice, emptyValues);
+    rewriter.replaceOp(topkPrefixSlices->indicesSlice, emptyIndices);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  auto selection =
+      createSortByRepeatedSelection(op, self, valuesResultTy, indicesResultTy,
+                                    dim, selectionCount, descending, rewriter);
+  if (failed(selection))
+    return failure();
+
+  if (topkPrefixSlices) {
+    rewriter.replaceOp(topkPrefixSlices->valuesSlice, selection->values);
+    rewriter.replaceOp(topkPrefixSlices->indicesSlice, selection->indices);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  rewriter.replaceOp(op, {selection->values, selection->indices});
   return success();
 }
 
@@ -2365,10 +3243,19 @@ public:
                          const TypeConverter *typeConverter) const override {
     if constexpr (!std::is_same_v<AtenOpT, AtenMatmulOp> &&
                   !std::is_same_v<AtenOpT, AtenMmOp> &&
-                  !std::is_same_v<AtenOpT, AtenBmmOp>) {
+                  !std::is_same_v<AtenOpT, AtenBmmOp> &&
+                  !std::is_same_v<AtenOpT, AtenAddmmOp>) {
       return false;
     } else {
-      auto lhs = adaptor.getSelf();
+      Value lhs;
+      if constexpr (std::is_same_v<AtenOpT, AtenAddmmOp>) {
+        lhs = adaptor.getMat1();
+        auto biasTy = dyn_cast<RankedTensorType>(adaptor.getSelf().getType());
+        if (biasTy && mlir::tosa::typeHasZeroDim(biasTy))
+          return false;
+      } else {
+        lhs = adaptor.getSelf();
+      }
       Value rhs;
       if constexpr (std::is_same_v<AtenOpT, AtenMatmulOp>)
         rhs = adaptor.getOther();
@@ -2383,16 +3270,18 @@ public:
         return false;
       if (!resultTy.hasStaticShape())
         return false;
-      if (mlir::tosa::typeHasZeroDim(resultTy))
-        return false;
-      return hasStaticZeroContraction(lhsTy, rhsTy);
+      return mlir::tosa::typeHasZeroDim(resultTy) ||
+             hasStaticZeroContraction(lhsTy, rhsTy);
     }
   }
 
+  // When keepRank3Result is true, return the native rank-3 TOSA matmul result;
+  // the caller is responsible for reshaping it to the operation's result shape.
   LogicalResult performMatmul(AtenOpT op, OpAdaptor adaptor,
                               ConversionPatternRewriter &rewriter, Value &lhs,
                               Value &rhs, Value &lhsZp, Value &rhsZp,
-                              Value &output) const {
+                              Value &output,
+                              bool keepRank3Result = false) const {
 
     auto lhsTy = cast<RankedTensorType>(lhs.getType());
     auto rhsTy = cast<RankedTensorType>(rhs.getType());
@@ -2410,13 +3299,17 @@ public:
       return rewriter.notifyMatchFailure(op,
                                          "Matmul: input datatypes mismatched");
 
+    Type inputElemTy{lhsElemTy};
+    auto accElemTy = getDefaultAccType(rewriter, inputElemTy);
+
     auto resultTy = dyn_cast<RankedTensorType>(
         OpConversionPattern<AtenOpT>::getTypeConverter()->convertType(
             op.getType()));
     if (resultTy && resultTy.hasStaticShape() &&
         !mlir::tosa::typeHasZeroDim(resultTy) &&
         hasStaticZeroContraction(lhsTy, rhsTy)) {
-      auto zeroOutput = tosa::getZerosLikeTensor(rewriter, op, resultTy);
+      auto zeroOutput =
+          tosa::getZerosLikeTensor(rewriter, op, resultTy.clone(accElemTy));
       if (!zeroOutput)
         return rewriter.notifyMatchFailure(
             op, "failed to materialize zero-contraction matmul result");
@@ -2822,23 +3715,21 @@ public:
     SmallVector<int64_t> matmulOutputShape(
         {matmulLhsShape[0], matmulLhsShape[1], matmulRhsShape[2]});
 
-    Type inputElemTy{lhsElemTy};
-    auto accElemTy = getDefaultAccType(rewriter, inputElemTy);
     auto mmOutputTy = RankedTensorType::get(
         makeShapeLLVMCompatible(matmulOutputShape), accElemTy);
 
-    Value mmOpResult =
-        tosa::MatMulOp::create(
-            rewriter, op->getLoc(),
-            OpConversionPattern<AtenOpT>::getTypeConverter()->convertType(
-                mmOutputTy),
-            matmulLhs, matmulRhs, lhsZp, rhsZp)
-            .getResult();
+    auto matmulOp = tosa::MatMulOp::create(
+        rewriter, op->getLoc(),
+        OpConversionPattern<AtenOpT>::getTypeConverter()->convertType(
+            mmOutputTy),
+        matmulLhs, matmulRhs, lhsZp, rhsZp);
+    Value mmOpResult = matmulOp.getResult();
 
     // Perform the reshape to output shape. This is always required unless max
     // input rank=3 and there was no broadcasting, in which case the tosa.matmul
     // output itself is correctly shaped.
-    bool performOpReshape = !(maxInputRank == 3 && !performBatchDimBroadcast);
+    bool performOpReshape =
+        !(maxInputRank == 3 && !performBatchDimBroadcast) && !keepRank3Result;
 
     if (performOpReshape) {
       // Since the output shape may be unknown, we construct it
@@ -3093,6 +3984,133 @@ public:
           op, "unsupported: aten.mm/aten.bmm with mixed quantization");
     }
 
+    return success();
+  }
+};
+
+// Lowers statically shaped floating-point addmm while retaining the rank-3
+// matmul result so that the bias add can be done before the reshape.
+class ConvertAtenAddmmOp : public ConvertAtenMatmulBaseOp<AtenAddmmOp> {
+  static bool isStaticRanked(RankedTensorType type, int64_t rank) {
+    return type && type.hasStaticShape() && type.getRank() == rank;
+  }
+
+  static std::optional<double> getConstantScalar(Value value) {
+    double floatValue;
+    if (matchPattern(value, m_TorchConstantFloat(&floatValue))) {
+      return floatValue;
+    }
+
+    int64_t intValue;
+    if (matchPattern(value, m_TorchConstantInt(&intValue))) {
+      return static_cast<double>(intValue);
+    }
+    return std::nullopt;
+  }
+
+  static FailureOr<Value> scaleTensor(AtenAddmmOp op, Value tensor,
+                                      Value scalar, double scalarValue,
+                                      ConversionPatternRewriter &rewriter) {
+    if (scalarValue == 1.0) {
+      return tensor;
+    }
+
+    auto tensorTy = cast<RankedTensorType>(tensor.getType());
+    SmallVector<int64_t> scalarShape(tensorTy.getRank(), 1);
+    Value scalarTensor;
+    if (failed(torchScalarToTosaTensor(rewriter, op, scalar, scalarTensor,
+                                       tensorTy.getElementType(),
+                                       scalarShape))) {
+      return failure();
+    }
+    return tosa::createMulOpAndCast(rewriter, op, tensorTy, tensor,
+                                    scalarTensor, /*shift=*/0)
+        .getResult();
+  }
+
+public:
+  using ConvertAtenMatmulBaseOp<AtenAddmmOp>::ConvertAtenMatmulBaseOp;
+  using OpAdaptor = AtenAddmmOp::Adaptor;
+
+  LogicalResult
+  matchAndRewriteImpl(AtenAddmmOp op, OpAdaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const override {
+    Value lhs = adaptor.getMat1();
+    Value rhs = adaptor.getMat2();
+    Value bias = adaptor.getSelf();
+    auto lhsTy = dyn_cast<RankedTensorType>(lhs.getType());
+    auto rhsTy = dyn_cast<RankedTensorType>(rhs.getType());
+    auto biasTy = dyn_cast<RankedTensorType>(bias.getType());
+    auto resultTy = dyn_cast<RankedTensorType>(
+        this->getTypeConverter()->convertType(op.getType()));
+
+    std::optional<double> alpha = getConstantScalar(op.getAlpha());
+    std::optional<double> beta = getConstantScalar(op.getBeta());
+    if (!alpha || !beta) {
+      return rewriter.notifyMatchFailure(op,
+                                         "requires constant alpha and beta");
+    }
+    if (!isStaticRanked(lhsTy, 2) || !isStaticRanked(rhsTy, 2) ||
+        !isStaticRanked(resultTy, 2)) {
+      return rewriter.notifyMatchFailure(
+          op, "requires static rank-2 matrices and result");
+    }
+    if (!biasTy || !biasTy.hasStaticShape() || biasTy.getRank() > 2) {
+      return rewriter.notifyMatchFailure(
+          op, "requires static broadcastable bias of rank at most 2");
+    }
+    if (!isa<FloatType>(lhsTy.getElementType()) ||
+        !isa<FloatType>(rhsTy.getElementType()) ||
+        !isa<FloatType>(biasTy.getElementType()) ||
+        !isa<FloatType>(resultTy.getElementType())) {
+      return rewriter.notifyMatchFailure(op, "requires floating-point tensors");
+    }
+
+    Value lhsZp, rhsZp, matmul;
+    if (failed(this->performMatmul(op, adaptor, rewriter, lhs, rhs, lhsZp,
+                                   rhsZp, matmul,
+                                   /*keepRank3Result=*/true))) {
+      return rewriter.notifyMatchFailure(op, "failed to lower addmm matmul");
+    }
+
+    FailureOr<Value> scaledMatmul =
+        scaleTensor(op, matmul, op.getAlpha(), *alpha, rewriter);
+    if (failed(scaledMatmul)) {
+      return rewriter.notifyMatchFailure(op, "failed to apply addmm alpha");
+    }
+
+    Value result = *scaledMatmul;
+    if (*beta != 0.0) {
+      Type accElemTy =
+          cast<RankedTensorType>(matmul.getType()).getElementType();
+      bias = tosa::tosaCastTensorToType(
+                 rewriter, bias,
+                 cast<RankedTensorType>(bias.getType()).clone(accElemTy))
+                 .value();
+      FailureOr<Value> scaledBias =
+          scaleTensor(op, bias, op.getBeta(), *beta, rewriter);
+      if (failed(scaledBias)) {
+        return rewriter.notifyMatchFailure(op, "failed to apply addmm beta");
+      }
+      bias = *scaledBias;
+
+      if (failed(tosa::EqualizeRanks(rewriter, op.getLoc(), result, bias))) {
+        return rewriter.notifyMatchFailure(
+            op, "failed to broadcast bias to addmm result");
+      }
+      result = tosa::AddOp::create(rewriter, op.getLoc(), result.getType(),
+                                   result, bias)
+                   .getResult();
+    }
+
+    result = tosa::tosaCastTensorToType(rewriter, result,
+                                        cast<RankedTensorType>(result.getType())
+                                            .clone(resultTy.getElementType()))
+                 .value();
+
+    rewriter.replaceOpWithNewOp<tosa::ReshapeOp>(
+        op, resultTy, result,
+        tosa::getTosaConstShape(rewriter, op.getLoc(), resultTy.getShape()));
     return success();
   }
 };
@@ -3463,10 +4481,16 @@ LogicalResult ConvertAtenOp<AtenConvolutionOp>::matchAndRewriteImpl(
   int64_t groups;
   if (!matchPattern(op.getGroups(), m_TorchConstantInt(&groups))) {
     return rewriter.notifyMatchFailure(op, "non-const group size unsupported");
-  } else if (groups != 1 && weightShape[1] != 1) {
+  } else if (groups != 1 && weightShape[1] != 1 && (is3D || transposed)) {
     return rewriter.notifyMatchFailure(
         op, "group size must be 1 (convolution) or weight.dim(1) must be 1 "
-            "(depthwise convolution)");
+            "(depthwise convolution) for 3D or transposed convolutions");
+  } else if (groups >= 32 && weightShape[1] != 1) {
+    // Grouped conv2d is decomposed into one tosa.conv2d per group; bail before
+    // emitting any IR when the group count would produce an excessive number of
+    // ops.
+    return rewriter.notifyMatchFailure(
+        op, "grouped convolution with groups >= 32 is unsupported");
   }
 
   SmallVector<int64_t> stride;
@@ -3761,40 +4785,30 @@ LogicalResult ConvertAtenOp<AtenConvolutionOp>::matchAndRewriteImpl(
         weight, weightShape, weightElemTy, transposedWeightPermutation,
         getTypeConverter(), rewriter, op->getLoc());
 
-    // TOSA 'out_pad' is a 4D array {top,bottom,left,right}.
-    // Map from PyTorch's (padding, output_padding):
-    //   out_pad_total(H/W) = output_padding(H/W) - 2*padding(H/W)
-    // Negative values need to be handled by cropping the output.
-    int64_t outPadH = outPaddingList[0] - 2 * paddingList[0];
-    int64_t outPadW = outPaddingList[1] - 2 * paddingList[1];
-
-    // Track if we need to slice to crop the output
-    bool needSlicing = (outPadH < 0 || outPadW < 0);
-
-    auto calculatePaddingOrCropping =
-        [](int64_t outPad) -> std::tuple<int64_t, int64_t, int64_t, int64_t> {
-      // Calculates padding or cropping for a single dimension
-      // in transposed convolution
-      // Returns {padBegin, padEnd, cropBegin, cropEnd}
-      if (outPad >= 0) {
-        int64_t padBegin = outPad / 2;
-        int64_t padEnd = outPad - padBegin;
-        return {padBegin, padEnd, 0, 0};
-      } else {
-        // Negative padding means we need to crop
-        int64_t totalCrop = -outPad;
-        int64_t cropBegin = (totalCrop + 1) / 2; // Crop more from begin if odd
-        int64_t cropEnd = totalCrop / 2;
-        return {0, 0, cropBegin, cropEnd};
-      }
+    // Map PyTorch's (padding, output_padding) to a TOSA out_pad plus an
+    // optional crop, per spatial dim. `padding` crops both sides; the end side
+    // is then shifted by (output_padding - padding): a positive delta pads the
+    // conv (out_pad_bottom), a negative delta crops the end.
+    // Returns {padBegin, padEnd, cropBegin, cropEnd}.
+    auto calculatePaddingOrCropping = [](int64_t padding, int64_t outputPadding)
+        -> std::tuple<int64_t, int64_t, int64_t, int64_t> {
+      int64_t cropBegin = padding;
+      int64_t endDelta = outputPadding - padding;
+      int64_t padEnd = endDelta > 0 ? endDelta : 0;
+      int64_t cropEnd = endDelta < 0 ? -endDelta : 0;
+      return {/*padBegin=*/0, padEnd, cropBegin, cropEnd};
     };
 
     // Determine cropping and actual padding
     auto [outPadTop, outPadBottom, cropTopH, cropBottomH] =
-        calculatePaddingOrCropping(outPadH);
+        calculatePaddingOrCropping(paddingList[0], outPaddingList[0]);
 
     auto [outPadLeft, outPadRight, cropTopW, cropBottomW] =
-        calculatePaddingOrCropping(outPadW);
+        calculatePaddingOrCropping(paddingList[1], outPaddingList[1]);
+
+    // We must slice whenever either dimension crops the conv output.
+    bool needSlicing =
+        (cropTopH > 0 || cropBottomH > 0 || cropTopW > 0 || cropBottomW > 0);
 
     SmallVector<int64_t, 4> outPad(
         {outPadTop, outPadBottom, outPadLeft, outPadRight});
@@ -3916,6 +4930,24 @@ LogicalResult ConvertAtenOp<AtenConvolutionOp>::matchAndRewriteImpl(
             tosa::getTosaConstShape(rewriter, op->getLoc(),
                                     transformedWeightShape))
             .getResult();
+  } else if (!is3D && !transposed) {
+    // grouped convolution: decompose into `groups` independent conv2d ops.
+    // Torch weight layout: [O, I/G, Kh, Kw] -> TOSA: [O, Kh, Kw, I/G]
+    // See paired emit branch below for the conv2d loop + tosa.concat.
+    outputCDim = makeShapeTorchCompatible(outputTy.getShape())[1];
+    int64_t cIn = inputShape[1];
+    if (outputCDim == kUnknownSize || cIn == kUnknownSize) {
+      return rewriter.notifyMatchFailure(
+          op, "grouped conv requires statically known channel dimensions");
+    }
+    if (cIn % groups != 0 || outputCDim % groups != 0) {
+      return rewriter.notifyMatchFailure(
+          op, "input/output channels must be divisible by groups");
+    }
+    transformedWeightShape = permuteShape(weightShape, weightPermutation);
+    transformedWeight =
+        transposeTensor(weight, weightShape, weightElemTy, weightPermutation,
+                        getTypeConverter(), rewriter, op->getLoc());
   } else {
     return rewriter.notifyMatchFailure(
         op, is3D ? "Unimplemented: grouped or depthwise 3D convolution "
@@ -4088,6 +5120,110 @@ LogicalResult ConvertAtenOp<AtenConvolutionOp>::matchAndRewriteImpl(
             rewriter.getDenseI64ArrayAttr(padding),
             rewriter.getDenseI64ArrayAttr(stride),
             rewriter.getDenseI64ArrayAttr(dilation), accType)
+            .getResult();
+  } else if (!is3D && !transposed) {
+    // grouped convolution: emit one tosa.conv2d per group then concat.
+    // transposedInput is NHWC [N, H, W, C_in]; transformedWeight is
+    // [C_out, Kh, Kw, C_in/G] after the paired weight-transform branch above.
+    auto transposedInputShape = makeShapeTorchCompatible(
+        cast<RankedTensorType>(transposedInput.getType()).getShape());
+    int64_t cInTotal = transposedInputShape[3];
+    int64_t cOutTotal = outputCDim;
+    int64_t cInPerGroup = cInTotal / groups;
+    int64_t cOutPerGroup = cOutTotal / groups;
+
+    auto biasValueOr = getOrCreateBias(cOutTotal);
+    if (failed(biasValueOr))
+      return failure();
+    bias = *biasValueOr;
+    biasElemTy = cast<RankedTensorType>(bias.getType()).getElementType();
+
+    // Per-group output shape: [N, H_out, W_out, C_out/G]
+    SmallVector<int64_t> perGroupOutputShape = {outputShape[0], outputShape[1],
+                                                outputShape[2], cOutPerGroup};
+    auto perGroupOutputTy = RankedTensorType::get(
+        makeShapeLLVMCompatible(perGroupOutputShape), biasElemTy);
+
+    // Per-group slice sizes — identical across all iterations.
+    SmallVector<int64_t> inputSliceSize(transposedInputShape);
+    inputSliceSize[3] = cInPerGroup;
+    auto inputSliceTy = RankedTensorType::get(
+        makeShapeLLVMCompatible(inputSliceSize), inputElemTy);
+    Value inputSizeConst =
+        tosa::getTosaConstShape(rewriter, op->getLoc(), inputSliceSize);
+
+    SmallVector<int64_t> weightSliceSize(transformedWeightShape);
+    weightSliceSize[0] = cOutPerGroup;
+    auto weightSliceTy = RankedTensorType::get(
+        makeShapeLLVMCompatible(weightSliceSize), weightElemTy);
+    Value weightSizeConst =
+        tosa::getTosaConstShape(rewriter, op->getLoc(), weightSliceSize);
+
+    SmallVector<int64_t> biasSliceSize = {cOutPerGroup};
+    auto biasSliceTy = RankedTensorType::get(
+        makeShapeLLVMCompatible(biasSliceSize), biasElemTy);
+    Value biasSizeConst =
+        tosa::getTosaConstShape(rewriter, op->getLoc(), biasSliceSize);
+
+    auto paddingAttr = rewriter.getDenseI64ArrayAttr(padding);
+    auto strideAttr = rewriter.getDenseI64ArrayAttr(stride);
+    auto dilationAttr = rewriter.getDenseI64ArrayAttr(dilation);
+
+    auto convertedInputSliceTy = getTypeConverter()->convertType(inputSliceTy);
+    auto convertedWeightSliceTy =
+        getTypeConverter()->convertType(weightSliceTy);
+    auto convertedBiasSliceTy = getTypeConverter()->convertType(biasSliceTy);
+    auto convertedPerGroupOutTy =
+        getTypeConverter()->convertType(perGroupOutputTy);
+
+    SmallVector<Value> groupResults;
+    groupResults.reserve(groups);
+    for (int64_t g = 0; g < groups; ++g) {
+      // Slice input on dim 3 (NHWC channel): [N, H, W, C_in/G]
+      SmallVector<int64_t> inputSliceStart(transposedInputShape.size(), 0);
+      inputSliceStart[3] = g * cInPerGroup;
+      auto inputSlice =
+          tosa::SliceOp::create(
+              rewriter, op->getLoc(), convertedInputSliceTy, transposedInput,
+              tosa::getTosaConstShape(rewriter, op->getLoc(), inputSliceStart),
+              inputSizeConst)
+              .getResult();
+
+      // Slice weight on dim 0 (output channels): [C_out/G, Kh, Kw, C_in/G]
+      SmallVector<int64_t> weightSliceStart(transformedWeightShape.size(), 0);
+      weightSliceStart[0] = g * cOutPerGroup;
+      auto weightSlice =
+          tosa::SliceOp::create(
+              rewriter, op->getLoc(), convertedWeightSliceTy, transformedWeight,
+              tosa::getTosaConstShape(rewriter, op->getLoc(), weightSliceStart),
+              weightSizeConst)
+              .getResult();
+
+      // Slice bias on dim 0: [C_out/G]
+      SmallVector<int64_t> biasSliceStart = {g * cOutPerGroup};
+      auto biasSlice =
+          tosa::SliceOp::create(
+              rewriter, op->getLoc(), convertedBiasSliceTy, bias,
+              tosa::getTosaConstShape(rewriter, op->getLoc(), biasSliceStart),
+              biasSizeConst)
+              .getResult();
+
+      auto groupConvResult =
+          tosa::Conv2DOp::create(rewriter, op->getLoc(), convertedPerGroupOutTy,
+                                 inputSlice, weightSlice, biasSlice, *inputZp,
+                                 *weightZp, paddingAttr, strideAttr,
+                                 dilationAttr, accType)
+              .getResult();
+      groupResults.push_back(groupConvResult);
+    }
+
+    // Concatenate group results along output-channel dim (NHWC dim 3).
+    auto concatOutputTy =
+        RankedTensorType::get(makeShapeLLVMCompatible(outputShape), biasElemTy);
+    convOpResult =
+        tosa::ConcatOp::create(rewriter, op->getLoc(),
+                               getTypeConverter()->convertType(concatOutputTy),
+                               groupResults, /*axis=*/3)
             .getResult();
   } else {
     return rewriter.notifyMatchFailure(
@@ -4665,6 +5801,11 @@ LogicalResult ConvertAtenOp<AtenPermuteOp>::matchAndRewriteImpl(
       return rewriter.notifyMatchFailure(op, "Not all dims are valid");
   }
 
+  if (selfRank == 0) {
+    rewriter.replaceOp(op, adaptor.getSelf());
+    return success();
+  }
+
   SmallVector<int32_t> dimListInt32;
   for (auto v : dimListInt)
     dimListInt32.push_back(v);
@@ -4995,16 +6136,25 @@ LogicalResult ConvertAtenOp<AtenGeluOp>::matchAndRewriteImpl(
         op, "Non-const approximate value not supported");
   }
 
+  // Compute both GELU modes in f32 for f16/bf16 inputs and round once at the
+  // end, avoiding cancellation after a low-precision erf or tanh.
+  auto originalResultType = resultType;
+  if (selfElemTy.isF16() || selfElemTy.isBF16()) {
+    selfType = selfType.clone(rewriter.getF32Type());
+    self = tosa::tosaCastTensorToType(rewriter, self, selfType).value();
+    selfElemTy = rewriter.getF32Type();
+    resultType = resultType.clone(selfElemTy);
+  }
+  Value output;
   if (approximate.compare("none") == 0) {
     // GELU(x) = x * CDF(x)
-    Value cdf =
-        buildUnitNormalCdf(rewriter, op, adaptor.getSelf(), selfElemTy).value();
+    Value cdf = buildUnitNormalCdf(rewriter, op, self, selfElemTy).value();
     cdf = tosa::tosaCastTensorToType(rewriter, cdf, selfType).value();
 
     auto result = tosa::createMulOpAndCast(rewriter, op, resultType, self, cdf,
                                            /*shift=*/0);
 
-    rewriter.replaceOp(op, result.getResult());
+    output = result.getResult();
   } else if (approximate.compare("tanh") == 0) {
     // "tanh" approximate
     // GELU(x) = 0.5 * x * (1 + Tanh(sqrt(2/pi) * (x + 0.044715 * x^3))
@@ -5016,34 +6166,24 @@ LogicalResult ConvertAtenOp<AtenGeluOp>::matchAndRewriteImpl(
           op, "Only static shape tensor types are currently supported for Tanh "
               "approximation");
 
-    auto numElem = std::accumulate(selfShape.begin(), selfShape.end(), 1,
-                                   std::multiplies<int64_t>());
-
-    Value half = tosa::getConstTensor<float>(rewriter, op,
-                                             SmallVector<float>(numElem, 0.5f),
-                                             selfShape, selfElemTy)
+    Value half = tosa::getSplatConstTensor<float>(rewriter, op, 0.5f, selfShape,
+                                                  selfElemTy)
                      .value();
-    Value one = tosa::getConstTensor<float>(rewriter, op,
-                                            SmallVector<float>(numElem, 1.0f),
-                                            selfShape, selfElemTy)
+    Value one = tosa::getSplatConstTensor<float>(rewriter, op, 1.0f, selfShape,
+                                                 selfElemTy)
                     .value();
-    Value three = tosa::getConstTensor<float>(rewriter, op,
-                                              SmallVector<float>(numElem, 3.0f),
-                                              selfShape, selfElemTy)
+    Value three = tosa::getSplatConstTensor<float>(rewriter, op, 3.0f,
+                                                   selfShape, selfElemTy)
                       .value();
 
     // 0.044715
-    Value magicNumber =
-        tosa::getConstTensor<float>(rewriter, op,
-                                    SmallVector<float>(numElem, 0.044715f),
-                                    selfShape, selfElemTy)
-            .value();
+    Value magicNumber = tosa::getSplatConstTensor<float>(
+                            rewriter, op, 0.044715f, selfShape, selfElemTy)
+                            .value();
 
     Value twoOverPi =
-        tosa::getConstTensor<float>(
-            rewriter, op,
-            SmallVector<float>(numElem,
-                               static_cast<float>(2.0 / llvm::numbers::pi)),
+        tosa::getSplatConstTensor<float>(
+            rewriter, op, static_cast<float>(2.0 / llvm::numbers::pi),
             selfShape, selfElemTy)
             .value();
 
@@ -5085,12 +6225,16 @@ LogicalResult ConvertAtenOp<AtenGeluOp>::matchAndRewriteImpl(
                                            halfInput.getResult(),
                                            tanhAdd.getResult(), /*shift=*/0);
 
-    rewriter.replaceOp(op, result.getResult());
+    output = result.getResult();
   } else {
     return rewriter.notifyMatchFailure(op,
                                        "Unsupported approximation algorithm");
   }
 
+  if (output.getType() != originalResultType)
+    output = tosa::tosaCastTensorToType(rewriter, output, originalResultType)
+                 .value();
+  rewriter.replaceOp(op, output);
   return success();
 }
 
@@ -5267,7 +6411,10 @@ LogicalResult ConvertAtenOp<AtenEmbeddingOp>::matchAndRewriteImpl(
   if (weightType.getRank() != 2)
     return op.emitError("weight must be of rank 2");
 
-  // FIXME: padding_idx, scale_grad_by_freq and sparse are not handled yet.
+  // PyTorch's forward implementation does not use padding_idx,
+  // scale_grad_by_freq, or sparse:
+  // https://github.com/pytorch/pytorch/blob/fa6f338ab692e5bec4537eb13cbf72cda0a7c6e7/aten/src/ATen/native/Embedding.cpp#L37
+  // These arguments only affect gradient computation.
   int64_t paddingIdx;
   if (!matchPattern(op.getPaddingIdx(), m_TorchConstantInt(&paddingIdx)))
     return rewriter.notifyMatchFailure(
@@ -5278,18 +6425,11 @@ LogicalResult ConvertAtenOp<AtenEmbeddingOp>::matchAndRewriteImpl(
                     m_TorchConstantBool(&scaleGradByFreq)))
     return rewriter.notifyMatchFailure(
         op, "only supports constant bool scale_grad_by_freq for embedding op");
-  if (scaleGradByFreq)
-    return rewriter.notifyMatchFailure(
-        op,
-        "only supports scale_grad_by_freq equals to False for embedding op");
 
   bool isSparse;
   if (!matchPattern(op.getSparse(), m_TorchConstantBool(&isSparse)))
     return rewriter.notifyMatchFailure(
         op, "only supports constant bool sparse for embedding op");
-  if (isSparse)
-    return rewriter.notifyMatchFailure(
-        op, "only support sparse equals to False for embedding op");
 
   // For inference:
   //    Weights [num_embeddings, embedding_dim], Indices [X, Y]
@@ -5328,12 +6468,10 @@ LogicalResult ConvertAtenOp<AtenEmbeddingOp>::matchAndRewriteImpl(
       indices,
       tosa::getTosaConstShape(rewriter, op->getLoc(), newIndicesShape));
 
-  auto castIndices =
-      tosa::tosaCastTensorToType(
-          rewriter, reshapedIndices,
-          RankedTensorType::get(makeShapeLLVMCompatible(newIndicesShape),
-                                rewriter.getIntegerType(32)))
-          .value();
+  Type indexElementType =
+      getNormalizedIndexElementType(indicesType.getElementType());
+  Value castIndices =
+      castTosaIndexToType(rewriter, reshapedIndices, indexElementType);
 
   SmallVector<int64_t> intermediateOutShape = {1, numIndices, weightShape[1]};
   auto gatherElemTy = weightType.getElementType();
@@ -5828,14 +6966,9 @@ LogicalResult ConvertAtenOp<AtenGatherOp>::matchAndRewriteImpl(
         op, "AtenGatherOp: support for dynamic input "
             "shape not implemented");
 
-  // index i64 to i32 for tosa compatitable
-  if (indexType.getElementType() != rewriter.getIntegerType(32)) {
-    index = tosa::tosaCastTensorToType(
-                rewriter, index,
-                RankedTensorType::get(indexType.getShape(),
-                                      rewriter.getIntegerType(32)))
-                .value();
-  }
+  Type indexElementType =
+      getNormalizedIndexElementType(indexType.getElementType());
+  index = castTosaIndexToType(rewriter, index, indexElementType);
 
   // Get positive dim
   int64_t dim{0};
@@ -5918,13 +7051,9 @@ LogicalResult ConvertAtenOp<AtenIndexSelectOp>::matchAndRewriteImpl(
         op, "AtenIndexSelectOp: support for dynamic input "
             "shape not implemented");
 
-  // index i64 to i32 for tosa compatible
-  if (indexType.getElementType() != rewriter.getIntegerType(32)) {
-    index = tosa::tosaCastTensorToType(
-                rewriter, index,
-                RankedTensorType::get(indexShape, rewriter.getIntegerType(32)))
-                .value();
-  }
+  Type indexElementType =
+      getNormalizedIndexElementType(indexType.getElementType());
+  index = castTosaIndexToType(rewriter, index, indexElementType);
 
   // Get positive dim
   int64_t dim;
@@ -5958,9 +7087,8 @@ LogicalResult ConvertAtenOp<AtenIndexSelectOp>::matchAndRewriteImpl(
     }
   }
 
-  auto indicesInputRankType =
-      RankedTensorType::get(makeShapeLLVMCompatible(indicesInputRankShape),
-                            rewriter.getIntegerType(32));
+  auto indicesInputRankType = RankedTensorType::get(
+      makeShapeLLVMCompatible(indicesInputRankShape), indexElementType);
 
   auto reshapedIndices = tosa::ReshapeOp::create(
       rewriter, op->getLoc(), indicesInputRankType, index,
@@ -5977,9 +7105,8 @@ LogicalResult ConvertAtenOp<AtenIndexSelectOp>::matchAndRewriteImpl(
     }
   }
 
-  auto tileType =
-      RankedTensorType::get(makeShapeLLVMCompatible(expandedIndicesShape),
-                            rewriter.getIntegerType(32));
+  auto tileType = RankedTensorType::get(
+      makeShapeLLVMCompatible(expandedIndicesShape), indexElementType);
 
   auto tileOpMultiples =
       tosa::getTosaConstShape(rewriter, op->getLoc(), tileShape);
@@ -6007,6 +7134,36 @@ LogicalResult ConvertAtenOp<AtenIndexSelectOp>::matchAndRewriteImpl(
   return success();
 }
 
+/// Wraps the negative entries of `index` around `maxIndex`.
+static std::optional<Value>
+wrapNegativeIndices(Value index, int64_t maxIndex, Operation *op,
+                    ConversionPatternRewriter &rewriter) {
+  auto indexType = cast<TensorType>(index.getType());
+  Value zeroValue = tosa::getIndexConstTensor(rewriter, op, {0}, {},
+                                              indexType.getElementType())
+                        .value();
+  auto maxIndexConstant = tosa::getIndexConstTensor(
+      rewriter, op, {maxIndex}, {}, indexType.getElementType());
+  if (!maxIndexConstant)
+    return std::nullopt;
+  Value maxIndexValue = maxIndexConstant.value();
+
+  if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), index, zeroValue)
+          .failed() ||
+      mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), index, maxIndexValue)
+          .failed())
+    return std::nullopt;
+
+  auto wrappedIndicesOp = tosa::CreateOpAndInfer<tosa::AddOp>(
+      rewriter, op->getLoc(), indexType, maxIndexValue, index);
+  auto boolType = indexType.clone(rewriter.getIntegerType(1));
+  auto isNegativeIndices = tosa::CreateOpAndInfer<tosa::GreaterOp>(
+      rewriter, op->getLoc(), boolType, zeroValue, index);
+  return tosa::CreateOpAndInfer<tosa::SelectOp>(rewriter, op->getLoc(),
+                                                indexType, isNegativeIndices,
+                                                wrappedIndicesOp, index);
+}
+
 template <>
 LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
     AtenIndexPutHackedTwinOp op, OpAdaptor adaptor,
@@ -6017,6 +7174,9 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
   if (!selfType)
     return rewriter.notifyMatchFailure(
         op, "Only tensor types input are currently supported");
+  if (!selfType.hasStaticShape())
+    return rewriter.notifyMatchFailure(op,
+                                       "unimplemented: dynamic input shape");
 
   auto fillValues = adaptor.getValues();
   auto valuesType = dyn_cast<TensorType>(fillValues.getType());
@@ -6031,8 +7191,16 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
   SmallVector<Value> tensorsTorchType;
   if (!getListConstructElements(tensorList, tensorsTorchType))
     return op.emitError("Tensor list is not from list construct");
+  if (static_cast<int64_t>(tensorsTorchType.size()) > selfType.getRank())
+    return rewriter.notifyMatchFailure(
+        op, "indices list size should not be greater than the input rank");
   auto indexTensors = getTypeConvertedValues(
       rewriter, op->getLoc(), getTypeConverter(), tensorsTorchType);
+  Type indexElementType = getCommonIndexElementType(indexTensors);
+  if (!indexElementType || llvm::any_of(indexTensors, [](Value index) {
+        return !isa<RankedTensorType>(index.getType());
+      }))
+    return rewriter.notifyMatchFailure(op, "expected ranked tensor indices");
 
   auto outType = getTypeConverter()->convertType(op.getType());
 
@@ -6059,13 +7227,12 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
     indexesShape.push_back(makeShapeTorchCompatible(indexShape));
     indexesRank.push_back(indexType.getRank());
 
-    // index i64 to i32 for tosa compatible
-    if (indexType.getElementType() != rewriter.getIntegerType(32))
-      index =
-          tosa::tosaCastTensorToType(
-              rewriter, index,
-              RankedTensorType::get(indexShape, rewriter.getIntegerType(32)))
-              .value();
+    index = castTosaIndexToType(rewriter, index, indexElementType);
+    std::optional<Value> wrappedIndex =
+        wrapNegativeIndices(index, selfType.getDimSize(i), op, rewriter);
+    if (!wrappedIndex)
+      return failure();
+    index = *wrappedIndex;
 
     // Expand last dim of index to tf indices [3] -> [3,1]
     // convert [0,0,0]  to [[0],[0],[0]]
@@ -6076,8 +7243,7 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
 
     auto indicesTfOneDim = tosa::CreateOpAndInfer<tosa::ReshapeOp>(
         rewriter, op->getLoc(),
-        RankedTensorType::get(indiceShapeOneDim, rewriter.getIntegerType(32)),
-        index,
+        RankedTensorType::get(indiceShapeOneDim, indexElementType), index,
         tosa::getTosaConstShape(rewriter, op->getLoc(), indiceShapeOneDim));
 
     // create concat tensor for indicesTf
@@ -6102,7 +7268,7 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
   indicesShapeConcat.push_back(indicesTfConcatTensors.size());
   auto indicesTf = tosa::CreateOpAndInfer<tosa::ConcatOp>(
       rewriter, op->getLoc(),
-      GetTypeFromTensorShape(indicesShapeConcat, rewriter.getIntegerType(32)),
+      GetTypeFromTensorShape(indicesShapeConcat, indexElementType),
       indicesTfConcatTensors, lastDim);
 
   if (!indicesTf)
@@ -6118,32 +7284,6 @@ LogicalResult ConvertAtenOp<AtenIndexPutHackedTwinOp>::matchAndRewriteImpl(
   rewriter.replaceOp(op, {result.value()});
 
   return success();
-}
-
-std::optional<Value> wrapNegativeIndices(Value index, int maxIndex,
-                                         Operation *op,
-                                         ConversionPatternRewriter &rewriter) {
-
-  auto zeroValue = tosa::getConstTensor<int32_t>(rewriter, op, 0, {}).value();
-  auto maxIndexValue =
-      tosa::getConstTensor<int32_t>(rewriter, op, maxIndex, {}).value();
-
-  if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), index, zeroValue)
-          .failed() ||
-      mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), index, maxIndexValue)
-          .failed())
-    return std::nullopt;
-
-  auto indexType = dyn_cast<RankedTensorType>(index.getType());
-
-  auto wrappedIndicesOp = tosa::CreateOpAndInfer<tosa::AddOp>(
-      rewriter, op->getLoc(), indexType, maxIndexValue, index);
-  auto boolType = indexType.clone(rewriter.getIntegerType(1));
-  auto isNegativeIndices = tosa::CreateOpAndInfer<tosa::GreaterOp>(
-      rewriter, op->getLoc(), boolType, zeroValue, index);
-  return tosa::CreateOpAndInfer<tosa::SelectOp>(rewriter, op->getLoc(),
-                                                indexType, isNegativeIndices,
-                                                wrappedIndicesOp, index);
 }
 
 template <>
@@ -6180,6 +7320,11 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
         "unimplemented: the tensor list is not from list construct");
   auto indexTensors = getTypeConvertedValues(
       rewriter, op->getLoc(), getTypeConverter(), tensorsTorchType);
+  Type indexElementType = getCommonIndexElementType(indexTensors);
+  if (!indexElementType || llvm::any_of(indexTensors, [](Value index) {
+        return !isa<RankedTensorType>(index.getType());
+      }))
+    return rewriter.notifyMatchFailure(op, "expected ranked tensor indices");
 
   auto outType = getTypeConverter()->convertType(op.getType());
 
@@ -6210,18 +7355,13 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
       indexesShape.push_back(makeShapeTorchCompatible(indexShape));
       indexesRank.push_back(indexType.getRank());
 
-      // Make type of index tosa compatible, i64 to i32.
-      if (indexType.getElementType() != rewriter.getIntegerType(32)) {
-        index =
-            tosa::tosaCastTensorToType(
-                rewriter, index,
-                RankedTensorType::get(indexShape, rewriter.getIntegerType(32)))
-                .value();
-      }
+      index = castTosaIndexToType(rewriter, index, indexElementType);
 
-      index = wrapNegativeIndices(index, inputTensorType.getShape()[i], op,
-                                  rewriter)
-                  .value();
+      auto wrappedIndex = wrapNegativeIndices(
+          index, inputTensorType.getShape()[i], op, rewriter);
+      if (!wrappedIndex)
+        return failure();
+      index = *wrappedIndex;
       // Expand last dim of index to tf indices [2,3] -> [2,3,1]
       SmallVector<int64_t> indiceShapeOneDim;
       for (auto shape : indexShape) {
@@ -6230,8 +7370,7 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
       indiceShapeOneDim.push_back(1);
       auto indicesTfOneDim = tosa::CreateOpAndInfer<tosa::ReshapeOp>(
           rewriter, op->getLoc(),
-          RankedTensorType::get(indiceShapeOneDim, rewriter.getIntegerType(32)),
-          index,
+          RankedTensorType::get(indiceShapeOneDim, indexElementType), index,
           tosa::getTosaConstShape(rewriter, op->getLoc(), indiceShapeOneDim));
 
       // create concat tensor for indicesTf
@@ -6375,7 +7514,7 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
     indicesShapeConcat.push_back(indicesTfConcatTensors.size());
     indicesTf = tosa::CreateOpAndInfer<tosa::ConcatOp>(
         rewriter, op->getLoc(),
-        GetTypeFromTensorShape(indicesShapeConcat, rewriter.getIntegerType(32)),
+        GetTypeFromTensorShape(indicesShapeConcat, indexElementType),
         indicesTfConcatTensors, lastDim);
 
   } else {
@@ -6384,18 +7523,14 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
     auto index = indexTensors[0];
     auto indexType = dyn_cast<RankedTensorType>(index.getType());
     auto indexShape = indexType.getShape();
-    // index i64 to i32 for tosa compatible
-    if (indexType.getElementType() != rewriter.getIntegerType(32)) {
-      index =
-          tosa::tosaCastTensorToType(
-              rewriter, index,
-              RankedTensorType::get(indexShape, rewriter.getIntegerType(32)))
-              .value();
-    }
 
-    index =
-        wrapNegativeIndices(index, inputTensorType.getShape()[0], op, rewriter)
-            .value();
+    index = castTosaIndexToType(rewriter, index, indexElementType);
+
+    auto wrappedIndex =
+        wrapNegativeIndices(index, inputTensorType.getShape()[0], op, rewriter);
+    if (!wrappedIndex)
+      return failure();
+    index = *wrappedIndex;
 
     // Expand last dim of index to tf indices [2,3] -> [2,3,1]
     SmallVector<int64_t> indicesShape;
@@ -6405,7 +7540,7 @@ LogicalResult ConvertAtenOp<AtenIndexTensorHackedTwinOp>::matchAndRewriteImpl(
     indicesShape.push_back(1);
     indicesTf = tosa::CreateOpAndInfer<tosa::ReshapeOp>(
         rewriter, op->getLoc(),
-        RankedTensorType::get(indicesShape, rewriter.getIntegerType(32)), index,
+        RankedTensorType::get(indicesShape, indexElementType), index,
         tosa::getTosaConstShape(rewriter, op->getLoc(), indicesShape));
   }
 
@@ -6474,13 +7609,9 @@ LogicalResult ConvertAtenOp<AtenScatterSrcOp>::matchAndRewriteImpl(
     return rewriter.notifyMatchFailure(
         op, "Support for dynamic shape not implemented");
 
-  // index i64 to i32 for tosa compatitable
-  if (indexType.getElementType() != rewriter.getIntegerType(32)) {
-    index = tosa::tosaCastTensorToType(
-                rewriter, index,
-                RankedTensorType::get(indexShape, rewriter.getIntegerType(32)))
-                .value();
-  }
+  Type indexElementType =
+      getNormalizedIndexElementType(indexType.getElementType());
+  index = castTosaIndexToType(rewriter, index, indexElementType);
 
   // Get positive dim
   int64_t dim{0};
@@ -6523,6 +7654,220 @@ LogicalResult ConvertAtenOp<AtenScatterSrcOp>::matchAndRewriteImpl(
     return rewriter.notifyMatchFailure(op, "Convert ScatterNdOp failed");
 
   rewriter.replaceOp(op, {result.value()});
+  return success();
+}
+
+// TOSA scatter overwrites duplicate destinations. Sum updates for each
+// flattened destination using dense selection for small intermediates, or
+// radix sort and a segmented scan for large ones, then add the sums to self.
+//
+// Dense policy: updates * destinations <= 1,048,576.
+// Before:
+//   torch.aten.scatter_add([10,20,30,40], 0, [2,1,2,0], [3,5,7,11])
+// After (schematic TOSA):
+//   dest = tosa.reshape(tosa.cast(index))                // [4,1]
+//   mask = tosa.equal(dest, [[0,1,2,3]])                 // [4,4]
+//   selected = tosa.select(mask, tosa.reshape(src), 0)   // [4,4]
+//   sums = tosa.reduce_sum(selected, axis=0)             // [[11,5,10,0]]
+//   result = tosa.reshape(tosa.add(tosa.reshape(self), sums))
+//                                                       // [21,25,40,40]
+//
+// Sorted policy: updates * destinations > 1,048,576.
+// Before:
+//   torch.aten.scatter_add(self<65537xf32>, 0, index<17xi64>, src<17xf32>)
+// After (schematic TOSA):
+//   dest = tosa.reshape(tosa.cast(index))                // [17,1]
+//   // buildScatterAddSortedSums expands into TOSA radix-sort permutations,
+//   // gather, a segmented scan, and scatter into unique output/scratch rows.
+//   scratch = tosa.scatter(zeros<1x65554x1>, unique_indices, scanned_values)
+//   sums = tosa.reshape(tosa.slice(scratch, first 65537 rows))
+//   result = tosa.reshape(tosa.add(tosa.reshape(self), sums))
+//
+// Higher-rank inputs also use strides and offsets to flatten destinations.
+// Both policies cast narrow floating-point inputs to the default accumulation
+// type before summing and adding self, then cast the result back afterwards.
+// Select the original self at untouched destinations to preserve signed zeros.
+template <>
+LogicalResult ConvertAtenOp<AtenScatterAddOp>::matchAndRewriteImpl(
+    AtenScatterAddOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  auto input = adaptor.getSelf();
+  auto index = adaptor.getIndex();
+  auto src = adaptor.getSrc();
+  auto inputType = dyn_cast<RankedTensorType>(input.getType());
+  auto indexType = dyn_cast<RankedTensorType>(index.getType());
+  auto srcType = dyn_cast<RankedTensorType>(src.getType());
+  auto resultType =
+      dyn_cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+  if (!inputType || !indexType || !srcType || !resultType)
+    return rewriter.notifyMatchFailure(op, "expected ranked tensors");
+  int64_t rank = inputType.getRank();
+  int64_t dim;
+  if (rank == 0 || !matchPattern(op.getDim(), m_TorchConstantInt(&dim)))
+    return rewriter.notifyMatchFailure(
+        op, "expected nonzero rank and constant dim");
+  dim = toPositiveDim(dim, rank);
+  if (!isValidDim(dim, rank))
+    return rewriter.notifyMatchFailure(op, "invalid dim");
+  if (indexType.hasStaticShape() && indexType.getNumElements() == 0) {
+    if (inputType != resultType)
+      return rewriter.notifyMatchFailure(op,
+                                         "empty index result must match self");
+    rewriter.replaceOp(op, input);
+    return success();
+  }
+  if (!inputType.hasStaticShape() || !indexType.hasStaticShape() ||
+      !srcType.hasStaticShape() || !resultType.hasStaticShape())
+    return rewriter.notifyMatchFailure(op, "expected static tensor shapes");
+
+  if (indexType.getRank() != rank || srcType.getRank() != rank)
+    return rewriter.notifyMatchFailure(op, "expected equal ranks");
+
+  auto inputShape = inputType.getShape();
+  auto indexShape = indexType.getShape();
+  auto srcShape = srcType.getShape();
+  Type elementType = inputType.getElementType();
+  if (elementType != srcType.getElementType() ||
+      elementType != resultType.getElementType() ||
+      inputShape != resultType.getShape() ||
+      !(indexType.getElementType().isInteger(32) ||
+        indexType.getElementType().isInteger(64)) ||
+      !(isa<FloatType>(elementType) ||
+        (isa<IntegerType>(elementType) && !elementType.isInteger(1))))
+    return rewriter.notifyMatchFailure(
+        op, "unsupported scatter_add types or result shape");
+  for (int64_t d = 0; d < rank; ++d)
+    if (indexShape[d] > srcShape[d] ||
+        (d != dim && indexShape[d] > inputShape[d]))
+      return rewriter.notifyMatchFailure(op, "index shape exceeds src or self");
+
+  int64_t updates = indexType.getNumElements();
+  int64_t destinations = inputType.getNumElements();
+  if (destinations > std::numeric_limits<int32_t>::max())
+    return rewriter.notifyMatchFailure(op,
+                                       "flattened indices exceed i32 range");
+
+  // Bound dense [updates, destinations] intermediates to 1M elements (4 MiB
+  // for f32 or 8 MiB for i64 if materialized). This is a workspace policy,
+  // rather than a measured performance crossover. Divide to avoid overflow.
+  constexpr int64_t kMaxDenseIntermediateElements = 1 << 20;
+  bool useDense = destinations > 0 &&
+                  updates <= kMaxDenseIntermediateElements / destinations;
+  // The sorted path needs i32 source positions and scratch destinations.
+  if (!useDense && updates > std::numeric_limits<int32_t>::max() - destinations)
+    return rewriter.notifyMatchFailure(
+        op, "sort-based scatter_add indices exceed i32 range");
+
+  Location loc = op.getLoc();
+  // Accumulate low-precision updates and self in f32, narrowing only after
+  // their addition so the update sum does not overflow prematurely in f16.
+  Type accumulationType = isa<FloatType>(elementType)
+                              ? getDefaultAccType(rewriter, elementType)
+                              : elementType;
+  auto i32 = rewriter.getI32Type();
+  auto flatIndexType = RankedTensorType::get({updates, 1}, i32);
+  auto flatValueType = RankedTensorType::get({updates, 1}, accumulationType);
+  auto flatInputType =
+      RankedTensorType::get({1, destinations}, accumulationType);
+  auto reshape = [&](Value value, RankedTensorType type) -> Value {
+    return tosa::ReshapeOp::create(
+        rewriter, loc, type, value,
+        tosa::getTosaConstShape(rewriter, loc, type.getShape()));
+  };
+
+  // PyTorch reads only the portion of src covered by index.
+  if (srcShape != indexShape) {
+    src = tosa::SliceOp::create(
+        rewriter, loc, RankedTensorType::get(indexShape, elementType), src,
+        tosa::getTosaConstShape(rewriter, loc, SmallVector<int64_t>(rank, 0)),
+        tosa::getTosaConstShape(rewriter, loc, indexShape));
+  }
+  src = tosa::tosaCastTensorToType(
+            rewriter, src, RankedTensorType::get(indexShape, accumulationType))
+            .value();
+  src = reshape(src, flatValueType);
+
+  // Linear destination = index[p] * stride[dim] + the contribution of every
+  // other coordinate in p. Constants encode those other coordinates.
+  SmallVector<int64_t> strides(rank, 1);
+  for (int64_t d = rank - 1; d > 0; --d)
+    strides[d - 1] = strides[d] * inputShape[d];
+  SmallVector<int32_t> offsets;
+  offsets.reserve(updates);
+  for (int64_t p = 0; p < updates; ++p) {
+    int64_t remaining = p;
+    int64_t offset = 0;
+    for (int64_t d = rank - 1; d >= 0; --d) {
+      int64_t coordinate = remaining % indexShape[d];
+      remaining /= indexShape[d];
+      if (d != dim)
+        offset += coordinate * strides[d];
+    }
+    offsets.push_back(static_cast<int32_t>(offset));
+  }
+  auto offset =
+      tosa::getConstTensor<int32_t>(rewriter, op, offsets, {updates, 1});
+  auto stride = tosa::getConstTensor<int32_t>(
+      rewriter, op, static_cast<int32_t>(strides[dim]), {1, 1});
+  if (!offset || !stride)
+    return rewriter.notifyMatchFailure(op, "failed to create index constants");
+  auto castIndex = tosa::tosaCastTensorToType(
+      rewriter, index, RankedTensorType::get(indexShape, i32));
+  if (!castIndex)
+    return rewriter.notifyMatchFailure(op, "failed to cast index to i32");
+  Value flatIndex = reshape(*castIndex, flatIndexType);
+  auto shift = tosa::getTosaMulShiftConstTensor(rewriter, op, 0);
+  flatIndex = tosa::MulOp::create(rewriter, loc, flatIndexType, flatIndex,
+                                  *stride, shift);
+  flatIndex =
+      tosa::AddOp::create(rewriter, loc, flatIndexType, flatIndex, *offset);
+
+  Value summed, touched;
+  if (useDense) {
+    SmallVector<int32_t> positions;
+    positions.reserve(destinations);
+    for (int64_t k = 0; k < destinations; ++k)
+      positions.push_back(static_cast<int32_t>(k));
+    auto range = tosa::getConstTensor<int32_t>(rewriter, op, positions,
+                                               {1, destinations});
+    if (!range)
+      return rewriter.notifyMatchFailure(op,
+                                         "failed to create destination range");
+    auto maskType =
+        RankedTensorType::get({updates, destinations}, rewriter.getI1Type());
+    Value mask =
+        tosa::EqualOp::create(rewriter, loc, maskType, flatIndex, *range);
+    auto zero = tosa::getZerosLikeTensor(rewriter, op, flatValueType);
+    if (!zero)
+      return rewriter.notifyMatchFailure(op, "failed to create zero updates");
+    auto matrixType =
+        RankedTensorType::get({updates, destinations}, accumulationType);
+    Value selected =
+        tosa::SelectOp::create(rewriter, loc, matrixType, mask, src, *zero);
+    summed = tosa::ReduceSumOp::create(rewriter, loc, flatInputType, selected,
+                                       rewriter.getI32IntegerAttr(0));
+    touched = tosa::ReduceAnyOp::create(
+        rewriter, loc, flatInputType.clone(rewriter.getI1Type()), mask,
+        rewriter.getI32IntegerAttr(0));
+  } else {
+    auto sortedSums =
+        buildScatterAddSortedSums(op, flatIndex, src, destinations, rewriter);
+    if (failed(sortedSums))
+      return rewriter.notifyMatchFailure(op, "failed to build sort-based sums");
+    std::tie(summed, touched) = *sortedSums;
+  }
+  input = tosa::tosaCastTensorToType(rewriter, input,
+                                     inputType.clone(accumulationType))
+              .value();
+  Value flatInput = reshape(input, flatInputType);
+  Value result =
+      tosa::AddOp::create(rewriter, loc, flatInputType, flatInput, summed);
+  result = reshape(result, resultType.clone(accumulationType));
+  result = tosa::tosaCastTensorToType(rewriter, result, resultType).value();
+  Value touchedMask = reshape(touched, resultType.clone(rewriter.getI1Type()));
+  result = tosa::SelectOp::create(rewriter, loc, resultType, touchedMask,
+                                  result, adaptor.getSelf());
+  rewriter.replaceOp(op, result);
   return success();
 }
 
@@ -7403,8 +8748,22 @@ LogicalResult ConvertAtenOp<AtenToDtypeOp>::matchAndRewriteImpl(
   auto resultTy = cast<RankedTensorType>(
       getTypeConverter()->convertType(op.getResult().getType()));
 
+  bool selfUnsigned = cast<BaseTensorType>(op.getSelf().getType())
+                          .getDtype()
+                          .isUnsignedInteger();
+  bool resultUnsigned =
+      cast<BaseTensorType>(op.getType()).getDtype().isUnsignedInteger();
+  // tosa.cast from float saturates to the signed range of the destination,
+  // and no wider integer type is available to convert through for unsigned
+  // destinations of 32 bits or more.
+  if (resultUnsigned && isa<mlir::FloatType>(selfType.getElementType()) &&
+      resultTy.getElementType().getIntOrFloatBitWidth() >= 32)
+    return rewriter.notifyMatchFailure(
+        op, "unimplemented: float to unsigned integer of 32 or more bits");
   Value result =
-      tosa::tosaCastTensorToType(rewriter, adaptor.getSelf(), resultTy).value();
+      tosa::tosaCastTensorToType(rewriter, adaptor.getSelf(), resultTy,
+                                 selfUnsigned, resultUnsigned)
+          .value();
 
   rewriter.replaceOp(op, result);
   return success();
@@ -7508,12 +8867,17 @@ public:
   }
 };
 
+struct PoolingInputResult {
+  Value input;
+  SmallVector<int64_t, 2> outputShape;
+};
+
 // Handle input slicing when needed for pooling operations
-Value applyPoolingInputSlice(PatternRewriter &rewriter, Location loc,
-                             Value input, DenseI64ArrayAttr kernelSize,
-                             DenseI64ArrayAttr strideArray,
-                             DenseI64ArrayAttr &padArray,
-                             ArrayRef<int64_t> dilationValues, bool ceilMode) {
+PoolingInputResult
+preparePoolingInput(PatternRewriter &rewriter, Location loc, Value input,
+                    DenseI64ArrayAttr kernelSize, DenseI64ArrayAttr strideArray,
+                    DenseI64ArrayAttr &padArray,
+                    ArrayRef<int64_t> dilationValues, bool ceilMode) {
 
   auto inputTy = cast<RankedTensorType>(input.getType());
 
@@ -7529,6 +8893,7 @@ Value applyPoolingInputSlice(PatternRewriter &rewriter, Location loc,
   bool needSlice = false;
   SmallVector<int64_t> startSlice(inputRank, 0);
   SmallVector<int64_t> sizeSlice(inputShape);
+  SmallVector<int64_t, 2> outputShape(2, kUnknownSize);
 
   // This function should be applied after transposing input from xCHW (PyTorch
   // format) to xHWC (TOSA format)
@@ -7549,16 +8914,16 @@ Value applyPoolingInputSlice(PatternRewriter &rewriter, Location loc,
       return;
 
     if (ceilMode) {
-      // Adjust pad_after to satisfy divisibility (no slicing)
-      if (remainder < padValues[padAfterIdx]) {
-        padValues[padAfterIdx] -= remainder;
-      } else {
-        padValues[padAfterIdx] += (s - remainder);
+      int64_t lastWindowStart = llvm::divideCeilSigned(dimSize, s) * s;
+      // A window starting in the right padding is ignored by the logic below.
+      if (lastWindowStart < dim + padValues[padBeforeIdx]) {
+        // Extend trailing padding to retain the final partial window.
+        padValues[padAfterIdx] += s - remainder;
+        return;
       }
-      return;
     }
 
-    // floor-mode (default): reduce pad_after or slice tail if needed
+    // Reduce trailing padding or slice unused trailing input.
     if (remainder > padValues[padAfterIdx]) {
       // Need to slice the trailing region
       sizeSlice[axis] = dim - (remainder - padValues[padAfterIdx]);
@@ -7576,6 +8941,18 @@ Value applyPoolingInputSlice(PatternRewriter &rewriter, Location loc,
   handleAxis(widthDim, kernelValues[1], strideValues[1], dilationValues[1],
              /*padBeforeIdx=*/2, /*padAfterIdx=*/3);
 
+  // Calculate the output shape from the adjusted input size and padding.
+  if (inputShape[heightDim] != kUnknownSize)
+    outputShape[0] = (sizeSlice[heightDim] + padValues[0] + padValues[1] -
+                      dilationValues[0] * (kernelValues[0] - 1) - 1) /
+                         strideValues[0] +
+                     1;
+  if (inputShape[widthDim] != kUnknownSize)
+    outputShape[1] = (sizeSlice[widthDim] + padValues[2] + padValues[3] -
+                      dilationValues[1] * (kernelValues[1] - 1) - 1) /
+                         strideValues[1] +
+                     1;
+
   if (needSlice) {
     input = tosa::SliceOp::create(
         rewriter, loc, RankedTensorType::get(sizeSlice, inputElemTy), input,
@@ -7584,7 +8961,17 @@ Value applyPoolingInputSlice(PatternRewriter &rewriter, Location loc,
   }
 
   padArray = rewriter.getDenseI64ArrayAttr(padValues);
-  return input;
+  return {input, outputShape};
+}
+
+Value applyPoolingInputSlice(PatternRewriter &rewriter, Location loc,
+                             Value input, DenseI64ArrayAttr kernelSize,
+                             DenseI64ArrayAttr strideArray,
+                             DenseI64ArrayAttr &padArray,
+                             ArrayRef<int64_t> dilationValues, bool ceilMode) {
+  return preparePoolingInput(rewriter, loc, input, kernelSize, strideArray,
+                             padArray, dilationValues, ceilMode)
+      .input;
 }
 
 template <typename AtenOpT, typename TosaOpT>
@@ -7992,7 +9379,10 @@ static LogicalResult getOutputTypeAndPoolingParameters(
     return rewriter.notifyMatchFailure(
         op, "NCHW->NHWC transpose requires 3D or 4D tensor");
 
-  SmallVector<int64_t, 2> kernelSizeInts, strideInts, paddingInts;
+  SmallVector<int64_t, 2> kernelSizeInts, strideInts;
+  // Sized for the asymmetric padding form below, which holds two extents per
+  // spatial dim.
+  SmallVector<int64_t, 4> paddingInts;
   if (!matchPattern(op.getKernelSize(),
                     m_TorchListOfConstantInts(kernelSizeInts)))
     return rewriter.notifyMatchFailure(
@@ -8000,9 +9390,33 @@ static LogicalResult getOutputTypeAndPoolingParameters(
   // For 1D ops, expand to 2D vector shape
   expandPoolParams(op, kernelSizeInts, 1);
 
+  constexpr size_t spatialRank = (std::is_same<AtenOpT, AtenMaxPool1dOp>() ||
+                                  std::is_same<AtenOpT, AtenAvgPool1dOp>())
+                                     ? 1
+                                     : 2;
+
   if (!matchPattern(op.getStride(), m_TorchListOfConstantInts(strideInts)))
     return rewriter.notifyMatchFailure(
         op, "Non-const stride for pooling op unsupported");
+
+  // The ONNX-to-Torch importer encodes dilation into the trailing half of the
+  // `stride` arg (DefaultDomainAtoF.cpp `AveragePool` legalization). TOSA
+  // pooling has no dilation, so strip the encoded tail when it is all 1s and
+  // bail otherwise. Decode before the 1D -> 2D expansion below, which would
+  // otherwise append to the encoded list.
+  if constexpr (std::is_same<AtenOpT, AtenAvgPool1dOp>() ||
+                std::is_same<AtenOpT, AtenAvgPool2dOp>()) {
+    if (strideInts.size() == 2 * spatialRank) {
+      ArrayRef<int64_t> encodedDilation =
+          ArrayRef<int64_t>(strideInts).drop_front(spatialRank);
+      if (!llvm::all_of(encodedDilation, [](int64_t d) { return d == 1; }))
+        return rewriter.notifyMatchFailure(
+            op, "Non-unit dilation encoded in stride is unsupported for TOSA "
+                "pooling lowering");
+      strideInts.truncate(spatialRank);
+    }
+  }
+
   // If `stride` is not specified by the user, it is assigned the value of empty
   // list during import. For such a case, the stride value is the kernel size.
   // See:
@@ -8013,44 +9427,51 @@ static LogicalResult getOutputTypeAndPoolingParameters(
     expandPoolParams(op, strideInts, 1);
   }
 
-  // The ONNX-to-Torch importer encodes dilation into the trailing half of the
-  // `stride` arg (DefaultDomainAtoF.cpp `AveragePool` legalization). TOSA
-  // pooling has no dilation, so strip the encoded tail when it is all 1s and
-  // bail otherwise.
-  if constexpr (std::is_same<AtenOpT, AtenAvgPool1dOp>() ||
-                std::is_same<AtenOpT, AtenAvgPool2dOp>()) {
-    const size_t expectedRank = kernelSizeInts.size();
-    if (strideInts.size() == 2 * expectedRank) {
-      ArrayRef<int64_t> encodedDilation =
-          ArrayRef<int64_t>(strideInts).drop_front(expectedRank);
-      if (!llvm::all_of(encodedDilation, [](int64_t d) { return d == 1; }))
-        return rewriter.notifyMatchFailure(
-            op, "Non-unit dilation encoded in stride is unsupported for TOSA "
-                "pooling lowering");
-      strideInts.truncate(expectedRank);
-    }
-  }
-
   if (!matchPattern(op.getPadding(), m_TorchListOfConstantInts(paddingInts)))
     return rewriter.notifyMatchFailure(
         op, "Non-const padding factor for pooling op unsupported");
-  expandPoolParams(op, paddingInts, 0);
+
+  // Torch pooling ops carry one symmetric padding extent per spatial dim. The
+  // ONNX importer additionally uses a `2 * spatialRank` form
+  // [begin..., end...] to express asymmetric pads, which the aten schema cannot
+  // represent (see the `AveragePool` legalization in DefaultDomainAtoF.cpp).
+  // Resolve both forms into explicit before/after extents so the rest of this
+  // function is arity-agnostic.
+  SmallVector<int64_t, 2> padBefore, padAfter;
+  if (paddingInts.size() == spatialRank) {
+    padBefore.assign(paddingInts.begin(), paddingInts.end());
+    padAfter.assign(paddingInts.begin(), paddingInts.end());
+  } else if (paddingInts.size() == 2 * spatialRank) {
+    padBefore.assign(paddingInts.begin(), paddingInts.begin() + spatialRank);
+    padAfter.assign(paddingInts.begin() + spatialRank, paddingInts.end());
+  } else {
+    return rewriter.notifyMatchFailure(
+        op, "padding for pooling op must hold one extent per spatial dim, or a "
+            "(begin, end) pair per spatial dim");
+  }
+  // For 1D ops the trailing spatial dim is synthetic, so it takes no padding.
+  expandPoolParams(op, padBefore, 0);
+  expandPoolParams(op, padAfter, 0);
 
   if constexpr (std::is_same<AtenOpT, AtenAvgPool1dOp>() ||
                 std::is_same<AtenOpT, AtenAvgPool2dOp>()) {
+    // Height is at index 0 and width at index 1 of the resolved extents.
+    int64_t padHBefore = padBefore[0], padWBefore = padBefore[1];
+    int64_t padHAfter = padAfter[0], padWAfter = padAfter[1];
+
     // When count_include_pad=true with non-zero padding, we will materialize an
     // explicit pad after transposing to NHWC. Track the padding extents and
     // zero out the TOSA op padding so the divisor matches the full kernel size.
     bool countIncludePad;
-    if ((paddingInts[0] != 0 || paddingInts[1] != 0) &&
+    if ((padHBefore != 0 || padWBefore != 0 || padHAfter != 0 ||
+         padWAfter != 0) &&
         (!matchPattern(op.getCountIncludePad(),
                        m_TorchConstantBool(&countIncludePad)) ||
 
          countIncludePad)) {
       // Remember the spatial padding so we can emit an NHWC tosa.pad right
       // after the transpose.
-      explicitNHWCPad.assign(
-          {paddingInts[0], paddingInts[0], paddingInts[1], paddingInts[1]});
+      explicitNHWCPad.assign({padHBefore, padHAfter, padWBefore, padWAfter});
 
       auto addPad = [](int64_t dim, int64_t before, int64_t after) -> int64_t {
         if (ShapedType::isDynamic(dim))
@@ -8065,19 +9486,20 @@ static LogicalResult getOutputTypeAndPoolingParameters(
       // Height stored at rank-2 and width at rank-1 while the tensor is still
       // in NCHW order; the NHWC transpose happens later.
       paddedShape[inputRank - 2] =
-          addPad(paddedShape[inputRank - 2], paddingInts[0], paddingInts[0]);
+          addPad(paddedShape[inputRank - 2], padHBefore, padHAfter);
       paddedShape[inputRank - 1] =
-          addPad(paddedShape[inputRank - 1], paddingInts[1], paddingInts[1]);
+          addPad(paddedShape[inputRank - 1], padWBefore, padWAfter);
       inputTy = RankedTensorType::get(paddedShape, inputTy.getElementType());
 
       // The TOSA op pad will be zero when we emit explicit NHWC pad.
-      paddingInts.assign(/*Count=*/2, /*Value=*/0);
+      padBefore.assign(/*Count=*/2, /*Value=*/0);
+      padAfter.assign(/*Count=*/2, /*Value=*/0);
     }
   }
 
   // Build the base TOSA pad vector (TOSA expects {top,bottom,left,right}).
-  SmallVector<int64_t, 4> padArr = {paddingInts[0], paddingInts[0],
-                                    paddingInts[1], paddingInts[1]};
+  SmallVector<int64_t, 4> padArr = {padBefore[0], padAfter[0], padBefore[1],
+                                    padAfter[1]};
   kernel = rewriter.getDenseI64ArrayAttr(kernelSizeInts);
   stride = rewriter.getDenseI64ArrayAttr(strideInts);
 
@@ -8151,6 +9573,287 @@ public:
   }
 };
 
+class ConvertAtenMaxPool2dWithIndicesOp
+    : public TorchToTosaOpConversionPattern<AtenMaxPool2dWithIndicesOp> {
+public:
+  using TorchToTosaOpConversionPattern::TorchToTosaOpConversionPattern;
+
+  LogicalResult
+  matchAndRewriteImpl(AtenMaxPool2dWithIndicesOp op, OpAdaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const override {
+    Value self = adaptor.getSelf();
+    auto inputTy = dyn_cast<RankedTensorType>(self.getType());
+    if (!inputTy || !inputTy.hasStaticShape() ||
+        (inputTy.getRank() != 3 && inputTy.getRank() != 4) ||
+        llvm::any_of(inputTy.getShape(), [](int64_t d) { return d <= 0; }))
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices requires a positive static rank-3 or "
+              "rank-4 input");
+    Type elementTy = inputTy.getElementType();
+    if (!elementTy.isF32() && !elementTy.isF16() && !elementTy.isBF16())
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices requires f32, f16, or bf16 input");
+
+    SmallVector<int64_t> kernel, stride, padding, dilation;
+    bool ceilMode;
+    if (!matchPattern(op.getKernelSize(), m_TorchListOfConstantInts(kernel)) ||
+        !matchPattern(op.getStride(), m_TorchListOfConstantInts(stride)) ||
+        !matchPattern(op.getPadding(), m_TorchListOfConstantInts(padding)) ||
+        !matchPattern(op.getDilation(), m_TorchListOfConstantInts(dilation)) ||
+        !matchPattern(op.getCeilMode(), m_TorchConstantBool(&ceilMode)))
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices requires constant pooling parameters");
+    if (stride.empty())
+      stride = kernel;
+    auto normalizePair = [](SmallVectorImpl<int64_t> &values) {
+      if (values.size() == 1)
+        values.push_back(values.front());
+      return values.size() == 2;
+    };
+    if (!normalizePair(kernel) || !normalizePair(stride) ||
+        !normalizePair(padding) || !normalizePair(dilation) ||
+        llvm::any_of(kernel, [](int64_t v) { return v <= 0; }) ||
+        llvm::any_of(stride, [](int64_t v) { return v <= 0; }))
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices requires valid 2D pooling parameters");
+    if (padding[0] != 0 || padding[1] != 0 || dilation[0] != 1 ||
+        dilation[1] != 1)
+      return rewriter.notifyMatchFailure(
+          op,
+          "max_pool2d_with_indices requires zero padding and unit dilation");
+
+    int64_t rank = inputTy.getRank();
+    int64_t height = inputTy.getDimSize(rank - 2);
+    int64_t width = inputTy.getDimSize(rank - 1);
+    auto outputDim = [ceilMode](int64_t input, int64_t kernel, int64_t stride) {
+      int64_t numerator = input - kernel;
+      int64_t quotient = numerator / stride;
+      int64_t remainder = numerator % stride;
+      if (ceilMode && remainder > 0)
+        ++quotient;
+      if (!ceilMode && remainder < 0)
+        --quotient;
+      int64_t output = quotient + 1;
+      // Drop ceil-mode windows starting outside the input, without multiplying
+      // their start coordinates before checking overflow.
+      if (ceilMode && output > 0 && (output - 1) > (input - 1) / stride)
+        --output;
+      return output;
+    };
+    int64_t outHeight = outputDim(height, kernel[0], stride[0]);
+    int64_t outWidth = outputDim(width, kernel[1], stride[1]);
+    if (outHeight <= 0 || outWidth <= 0)
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices requires positive output dimensions");
+
+    auto valuesTy = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult0().getType()));
+    auto indicesTy = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getResult1().getType()));
+    SmallVector<int64_t> resultShape(inputTy.getShape());
+    resultShape[rank - 2] = outHeight;
+    resultShape[rank - 1] = outWidth;
+    if (!valuesTy || !indicesTy || valuesTy.getElementType() != elementTy ||
+        !indicesTy.getElementType().isInteger(64) ||
+        !llvm::equal(valuesTy.getShape(), resultShape) ||
+        !llvm::equal(indicesTy.getShape(), resultShape))
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices requires matching static result shapes "
+              "and i64 indices");
+
+    int64_t batch = rank == 4 ? inputTy.getDimSize(0) : 1;
+    int64_t channels, inputArea, outputArea, horizontalArea, horizontalElements,
+        verticalElements, ignored;
+    int64_t kernelHeight = std::min(kernel[0], height);
+    int64_t kernelWidth = std::min(kernel[1], width);
+    if (llvm::MulOverflow(batch, inputTy.getDimSize(rank - 3), channels) ||
+        llvm::MulOverflow(height, width, inputArea) ||
+        llvm::MulOverflow(outHeight, outWidth, outputArea) ||
+        llvm::MulOverflow(height, outWidth, horizontalArea) ||
+        llvm::MulOverflow(channels, inputArea, ignored) ||
+        llvm::MulOverflow(channels, outputArea, ignored) ||
+        llvm::MulOverflow(horizontalArea, kernelWidth, horizontalElements) ||
+        llvm::MulOverflow(outputArea, kernelHeight, verticalElements) ||
+        llvm::MulOverflow(channels, horizontalElements, ignored) ||
+        llvm::MulOverflow(channels, verticalElements, ignored) ||
+        kernelHeight > std::numeric_limits<int32_t>::max() ||
+        kernelWidth > std::numeric_limits<int32_t>::max() ||
+        static_cast<uint64_t>(std::max(horizontalElements, verticalElements)) >
+            std::numeric_limits<size_t>::max() / sizeof(int64_t))
+      return rewriter.notifyMatchFailure(
+          op, "max_pool2d_with_indices tensor size overflows");
+
+    Location loc = op.getLoc();
+    Type indexElementTy = indicesTy.getElementType();
+    auto permutation = rewriter.getDenseI32ArrayAttr({0, 2, 1});
+    // Fold N*C into gather's channels so spatial maps are shared across planes.
+    Value input =
+        reshapeTensor(self, {1, channels, inputArea}, elementTy, rewriter, loc);
+    input = tosa::TransposeOp::create(
+        rewriter, loc,
+        RankedTensorType::get({1, inputArea, channels}, elementTy), input,
+        permutation);
+
+    // Reduce horizontal windows, then vertical windows, carrying the original
+    // image indices. The number of TOSA operations does not grow with the
+    // kernel.
+    auto poolAxis = [&](Value values, Value indices,
+                        bool horizontal) -> FailureOr<std::pair<Value, Value>> {
+      int64_t rows = horizontal ? height : outHeight;
+      int64_t windowCount = horizontal ? horizontalArea : outputArea;
+      int64_t windowSize = horizontal ? kernelWidth : kernelHeight;
+      int64_t mapSize = horizontal ? horizontalElements : verticalElements;
+      SmallVector<int64_t> spatialIndices;
+      SmallVector<bool> validPositions;
+      spatialIndices.reserve(mapSize);
+      validPositions.reserve(mapSize);
+      for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t col = 0; col < outWidth; ++col) {
+          int64_t start = horizontal ? col * stride[1] : row * stride[0];
+          int64_t extent = horizontal ? width : height;
+          for (int64_t k = 0; k < windowSize; ++k) {
+            bool valid = k < extent - start;
+            // Invalid ceil-tail positions still need an in-bounds gather index.
+            int64_t index = 0;
+            if (valid)
+              index = horizontal ? row * width + start + k
+                                 : (start + k) * outWidth + col;
+            spatialIndices.push_back(index);
+            validPositions.push_back(valid);
+          }
+        }
+      }
+      auto map = tosa::getConstTensor<int64_t>(rewriter, op, spatialIndices,
+                                               {1, mapSize});
+      auto valid = tosa::getConstTensor<bool>(rewriter, op, validPositions,
+                                              {windowCount, 1, windowSize});
+      if (!map || !valid)
+        return failure();
+
+      auto windowTy =
+          RankedTensorType::get({windowCount, channels, windowSize}, elementTy);
+      auto maskTy = windowTy.clone(rewriter.getI1Type());
+      auto scoreTy = windowTy.clone(rewriter.getI8Type());
+      auto reducedTy =
+          RankedTensorType::get({windowCount, channels, 1}, elementTy);
+      auto winnerTy =
+          RankedTensorType::get({windowCount, channels}, rewriter.getI64Type());
+      auto axis = rewriter.getI32IntegerAttr(2);
+      auto nanMode = tosa::NanPropagationModeAttr::get(
+          rewriter.getContext(), tosa::NanPropagationMode::PROPAGATE);
+      auto gatherWindows = [&](Value source) -> Value {
+        Type type = cast<RankedTensorType>(source.getType()).getElementType();
+        Value gathered = tosa::GatherOp::create(
+            rewriter, loc, RankedTensorType::get({1, mapSize, channels}, type),
+            source, *map);
+        gathered = reshapeTensor(gathered, {windowCount, windowSize, channels},
+                                 type, rewriter, loc);
+        return tosa::TransposeOp::create(rewriter, loc, windowTy.clone(type),
+                                         gathered, permutation);
+      };
+      Value windows = gatherWindows(values);
+      Value indexWindows;
+      if (indices) {
+        indexWindows = gatherWindows(indices);
+      } else {
+        indexWindows = reshapeTensor(*map, {windowCount, 1, windowSize},
+                                     indexElementTy, rewriter, loc);
+        if (channels != 1)
+          indexWindows = tosa::TileOp::create(
+              rewriter, loc, windowTy.clone(indexElementTy), indexWindows,
+              tosa::getTosaConstShape(rewriter, loc, {1, channels, 1}));
+      }
+
+      Value nonNan =
+          tosa::EqualOp::create(rewriter, loc, maskTy, windows, windows);
+      Value validNumeric =
+          tosa::LogicalAndOp::create(rewriter, loc, maskTy, nonNan, *valid);
+      Value isNan = tosa::LogicalNotOp::create(rewriter, loc, maskTy, nonNan);
+      Value validNan =
+          tosa::LogicalAndOp::create(rewriter, loc, maskTy, isNan, *valid);
+      auto scalarTy = RankedTensorType::get({1, 1, 1}, elementTy);
+      Value negativeInfinity = tosa::ConstOp::create(
+          rewriter, loc, scalarTy,
+          DenseElementsAttr::get(
+              scalarTy,
+              FloatAttr::get(
+                  elementTy,
+                  APFloat::getInf(
+                      cast<FloatType>(elementTy).getFloatSemantics(), true))));
+      Value numericWindows = tosa::SelectOp::create(
+          rewriter, loc, windowTy, validNumeric, windows, negativeInfinity);
+      Value maximum = tosa::ReduceMaxOp::create(rewriter, loc, reducedTy,
+                                                numericWindows, axis, nanMode);
+      Value ties =
+          tosa::EqualOp::create(rewriter, loc, maskTy, windows, maximum);
+      Value eligible =
+          tosa::LogicalAndOp::create(rewriter, loc, maskTy, validNumeric, ties);
+      Value scores = tosa::CastOp::create(rewriter, loc, scoreTy, eligible);
+      Value first = tosa::ArgMaxOp::create(rewriter, loc, winnerTy, scores,
+                                           axis, nanMode);
+
+      // Argmax keeps the first tie. Reverse NaN scores to find the last NaN,
+      // preserving Torch's row-major selection rule through both reductions.
+      Value nanScores = tosa::CastOp::create(rewriter, loc, scoreTy, validNan);
+      Value reversed =
+          tosa::ReverseOp::create(rewriter, loc, scoreTy, nanScores, axis);
+      Value fromEnd = tosa::ArgMaxOp::create(rewriter, loc, winnerTy, reversed,
+                                             axis, nanMode);
+      auto lastOffset = tosa::getConstTensor<int64_t>(
+          rewriter, op, {static_cast<int32_t>(windowSize - 1)}, {1, 1});
+      if (!lastOffset)
+        return failure();
+      Value last =
+          tosa::SubOp::create(rewriter, loc, winnerTy, *lastOffset, fromEnd);
+      Value hasNan = tosa::ReduceAnyOp::create(
+          rewriter, loc, reducedTy.clone(rewriter.getI1Type()), validNan, axis);
+      hasNan = reshapeTensor(hasNan, {windowCount, channels},
+                             rewriter.getI1Type(), rewriter, loc);
+      Value winner =
+          tosa::SelectOp::create(rewriter, loc, winnerTy, hasNan, last, first);
+      winner = reshapeTensor(winner, {windowCount * channels, 1},
+                             rewriter.getI64Type(), rewriter, loc);
+      auto selectWinner = [&](Value candidates) -> Value {
+        Type type =
+            cast<RankedTensorType>(candidates.getType()).getElementType();
+        candidates =
+            reshapeTensor(candidates, {windowCount * channels, windowSize, 1},
+                          type, rewriter, loc);
+        Value selected = tosa::GatherOp::create(
+            rewriter, loc,
+            RankedTensorType::get({windowCount * channels, 1, 1}, type),
+            candidates, winner);
+        return reshapeTensor(selected, {1, windowCount, channels}, type,
+                             rewriter, loc);
+      };
+      // Gather the winning value rather than returning ReduceMax, so equal
+      // positive/negative zeros retain the selected input's sign.
+      Value selectedValues = selectWinner(windows);
+      Value selectedIndices = selectWinner(indexWindows);
+      return std::make_pair(selectedValues, selectedIndices);
+    };
+    auto horizontal = poolAxis(input, Value(), true);
+    if (failed(horizontal))
+      return failure();
+    auto vertical = poolAxis(horizontal->first, horizontal->second, false);
+    if (failed(vertical))
+      return failure();
+
+    auto restoreShape = [&](Value value, RankedTensorType resultTy) -> Value {
+      Type resultElementTy = resultTy.getElementType();
+      Value transposed = tosa::TransposeOp::create(
+          rewriter, loc,
+          RankedTensorType::get({1, channels, outputArea}, resultElementTy),
+          value, permutation);
+      return reshapeTensor(transposed, resultShape, resultElementTy, rewriter,
+                           loc);
+    };
+    rewriter.replaceOp(op, {restoreShape(vertical->first, valuesTy),
+                            restoreShape(vertical->second, indicesTy)});
+    return success();
+  }
+};
+
 // Legalization for aten.max_pool1d
 class ConvertAtenMaxPool1dOp
     : public ConvertAtenPoolingBaseOp<AtenMaxPool1dOp, tosa::MaxPool2dOp> {
@@ -8219,26 +9922,687 @@ public:
   }
 };
 
+// Legalization for aten.max_pool3d.
+//
+// Lowering flow:
+// 1. Validate the input and pooling parameters.
+// 2. Normalize to NCDHW and pool HxW with N and D folded together.
+// 3. Pool D as Dx1 with N, OH, and OW folded together.
+// 4. Restore the original NCDHW or CDHW layout.
+//
+// Steps 2 and 3 use tosa.max_pool2d. Taking the maximum over HxW and then D
+// equals taking the maximum over the original DxHxW window. Folding dimensions
+// requires static input shapes, and TOSA pooling requires unit dilation.
+class ConvertAtenMaxPool3dOp
+    : public TorchToTosaOpConversionPattern<AtenMaxPool3dOp> {
+public:
+  using TorchToTosaOpConversionPattern<
+      AtenMaxPool3dOp>::TorchToTosaOpConversionPattern;
+  using OpAdaptor = AtenMaxPool3dOp::Adaptor;
+
+  LogicalResult
+  matchAndRewriteImpl(AtenMaxPool3dOp op, OpAdaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    // 1. Validate the input and pooling parameters.
+    Value input = adaptor.getSelf();
+    auto inputTy = dyn_cast<RankedTensorType>(input.getType());
+    if (!inputTy || (inputTy.getRank() != 4 && inputTy.getRank() != 5))
+      return rewriter.notifyMatchFailure(
+          op, "MaxPool3d requires a rank 4 or rank 5 tensor input");
+    if (!inputTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(
+          op, "MaxPool3d currently requires a statically shaped input");
+
+    SmallVector<int64_t, 3> kernel, stride, padding, dilation;
+    if (!matchPattern(op.getKernelSize(), m_TorchListOfConstantInts(kernel)) ||
+        !matchPattern(op.getStride(), m_TorchListOfConstantInts(stride)) ||
+        !matchPattern(op.getPadding(), m_TorchListOfConstantInts(padding)) ||
+        !matchPattern(op.getDilation(), m_TorchListOfConstantInts(dilation)))
+      return rewriter.notifyMatchFailure(
+          op, "MaxPool3d requires constant pooling parameters");
+
+    auto expandTo3d = [](SmallVectorImpl<int64_t> &values) {
+      if (values.size() == 1)
+        values.resize(3, values.front());
+    };
+    expandTo3d(kernel);
+    expandTo3d(padding);
+    expandTo3d(dilation);
+
+    if (stride.empty())
+      stride.assign(kernel.begin(), kernel.end());
+    else
+      expandTo3d(stride);
+
+    if (kernel.size() != 3 || stride.size() != 3 || padding.size() != 3 ||
+        dilation.size() != 3)
+      return rewriter.notifyMatchFailure(
+          op, "MaxPool3d pooling parameters must have one or three values");
+    if (!llvm::all_of(dilation, [](int64_t value) { return value == 1; }))
+      return rewriter.notifyMatchFailure(
+          op, "TOSA pooling only supports unit dilation");
+
+    bool ceilMode;
+    if (!matchPattern(op.getCeilMode(), m_TorchConstantBool(&ceilMode)))
+      return rewriter.notifyMatchFailure(
+          op, "MaxPool3d requires constant ceil_mode");
+
+    SmallVector<int64_t> inputShape(inputTy.getShape());
+    const bool hasBatch = inputTy.getRank() == 5;
+    Type elementTy = inputTy.getElementType();
+
+    // 2. Normalize to NCDHW, then pool HxW independently for every depth plane
+    // by folding N and D together.
+    if (!hasBatch) {
+      inputShape.insert(inputShape.begin(), 1);
+      input = reshapeTensor(input, inputShape, elementTy, rewriter, loc);
+    }
+
+    const int64_t n = inputShape[0];
+    const int64_t c = inputShape[1];
+    const int64_t d = inputShape[2];
+    const int64_t h = inputShape[3];
+    const int64_t w = inputShape[4];
+
+    input = transposeTensor(input, {n, c, d, h, w}, elementTy, {0, 2, 3, 4, 1},
+                            this->getTypeConverter(), rewriter, loc);
+    input = reshapeTensor(input, {n * d, h, w, c}, elementTy, rewriter, loc);
+
+    auto hwPooled =
+        createMaxPool2d(input, {kernel[1], kernel[2]}, {stride[1], stride[2]},
+                        {padding[1], padding[2]}, ceilMode, rewriter, loc);
+
+    // 3. Pool D as Dx1 by folding N and the already-pooled OH and OW
+    // dimensions together.
+    Value depthInput = reshapeTensor(hwPooled.value,
+                                     {n, d, hwPooled.height, hwPooled.width, c},
+                                     elementTy, rewriter, loc);
+    depthInput = transposeTensor(
+        depthInput, {n, d, hwPooled.height, hwPooled.width, c}, elementTy,
+        {0, 2, 3, 1, 4}, this->getTypeConverter(), rewriter, loc);
+    int64_t depthBatch = n * hwPooled.height * hwPooled.width;
+    depthInput = reshapeTensor(depthInput, {depthBatch, d, 1, c}, elementTy,
+                               rewriter, loc);
+
+    auto depthPooled =
+        createMaxPool2d(depthInput, {kernel[0], 1}, {stride[0], 1},
+                        {padding[0], 0}, ceilMode, rewriter, loc);
+
+    // 4. Restore NCDHW and remove the synthetic batch for a CDHW input.
+    Value result = reshapeTensor(
+        depthPooled.value,
+        {n, hwPooled.height, hwPooled.width, depthPooled.height, c}, elementTy,
+        rewriter, loc);
+    result = transposeTensor(
+        result, {n, hwPooled.height, hwPooled.width, depthPooled.height, c},
+        elementTy, {0, 4, 3, 1, 2}, this->getTypeConverter(), rewriter, loc);
+    if (!hasBatch)
+      result = reshapeTensor(
+          result, {c, depthPooled.height, hwPooled.height, hwPooled.width},
+          elementTy, rewriter, loc);
+    auto expectedResultTy = dyn_cast<TensorType>(
+        this->getTypeConverter()->convertType(op.getType()));
+    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, expectedResultTy, result);
+    return success();
+  }
+
+private:
+  struct Pool2dResult {
+    Value value;
+    int64_t height;
+    int64_t width;
+  };
+
+  // Emits one separable pooling stage. The input is NHWC; kernel, stride, and
+  // padding are ordered HW.
+  static Pool2dResult createMaxPool2d(Value input, ArrayRef<int64_t> kernel,
+                                      ArrayRef<int64_t> stride,
+                                      ArrayRef<int64_t> padding, bool ceilMode,
+                                      ConversionPatternRewriter &rewriter,
+                                      Location loc) {
+    auto inputTy = cast<RankedTensorType>(input.getType());
+    ArrayRef<int64_t> inputShape = inputTy.getShape();
+    Type elementTy = inputTy.getElementType();
+
+    auto kernelAttr = rewriter.getDenseI64ArrayAttr(kernel);
+    auto strideAttr = rewriter.getDenseI64ArrayAttr(stride);
+    auto padAttr = rewriter.getDenseI64ArrayAttr(
+        {padding[0], padding[0], padding[1], padding[1]});
+    auto prepared = preparePoolingInput(rewriter, loc, input, kernelAttr,
+                                        strideAttr, padAttr, {1, 1}, ceilMode);
+
+    auto outputTy =
+        RankedTensorType::get({inputShape[0], prepared.outputShape[0],
+                               prepared.outputShape[1], inputShape[3]},
+                              elementTy);
+    Value result = tosa::MaxPool2dOp::create(
+        rewriter, loc, outputTy, prepared.input, kernelAttr, strideAttr,
+        padAttr,
+        tosa::NanPropagationModeAttr::get(rewriter.getContext(),
+                                          tosa::NanPropagationMode::PROPAGATE));
+    return {result, prepared.outputShape[0], prepared.outputShape[1]};
+  }
+};
+
+// Sum each AvgPool3d window with an FP32 convolution, then apply its divisor.
+// The convolution backend determines the floating-point accumulation order.
+class ConvertAtenAvgPool3dOp
+    : public TorchToTosaOpConversionPattern<AtenAvgPool3dOp> {
+public:
+  using TorchToTosaOpConversionPattern<
+      AtenAvgPool3dOp>::TorchToTosaOpConversionPattern;
+  using OpAdaptor = AtenAvgPool3dOp::Adaptor;
+
+  LogicalResult
+  matchAndRewriteImpl(AtenAvgPool3dOp op, OpAdaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    // 1. Validate the input and pooling parameters.
+    Value input = adaptor.getSelf();
+    auto inputTy = dyn_cast<RankedTensorType>(input.getType());
+    if (!inputTy || (inputTy.getRank() != 4 && inputTy.getRank() != 5))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d requires a rank 4 or rank 5 tensor input");
+    if (!inputTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d currently requires a statically shaped input");
+
+    Type originalElementTy = inputTy.getElementType();
+    if ((!originalElementTy.isF32() && !originalElementTy.isF16() &&
+         !originalElementTy.isBF16()) ||
+        !llvm::all_of(inputTy.getShape(), [](int64_t dim) { return dim > 0; }))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d requires f32, f16 or bf16 input with positive static "
+              "dimensions");
+
+    SmallVector<int64_t, 3> kernel, stride, padding;
+    if (!matchPattern(op.getKernelSize(), m_TorchListOfConstantInts(kernel)) ||
+        !matchPattern(op.getStride(), m_TorchListOfConstantInts(stride)) ||
+        !matchPattern(op.getPadding(), m_TorchListOfConstantInts(padding)))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d requires constant pooling parameters");
+
+    auto expandTo3d = [](SmallVectorImpl<int64_t> &values) {
+      if (values.size() == 1)
+        values.resize(3, values.front());
+    };
+    expandTo3d(kernel);
+    expandTo3d(padding);
+
+    if (stride.empty())
+      stride.assign(kernel.begin(), kernel.end());
+    else
+      expandTo3d(stride);
+
+    if (kernel.size() != 3 || stride.size() != 3 || padding.size() != 3)
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d pooling parameters must have one or three values");
+    for (unsigned axis = 0; axis < 3; ++axis)
+      if (kernel[axis] <= 0 || stride[axis] <= 0 || padding[axis] < 0 ||
+          padding[axis] > kernel[axis] / 2)
+        return rewriter.notifyMatchFailure(op, "invalid AvgPool3d parameters");
+
+    bool ceilMode, countIncludePad;
+    if (!matchPattern(op.getCeilMode(), m_TorchConstantBool(&ceilMode)) ||
+        !matchPattern(op.getCountIncludePad(),
+                      m_TorchConstantBool(&countIncludePad)))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d requires constant ceil_mode and count_include_pad");
+    const bool hasOverride =
+        !isa<Torch::NoneType>(op.getDivisorOverride().getType());
+    int64_t divisor = 1;
+    if (hasOverride &&
+        (!matchPattern(op.getDivisorOverride(), m_TorchConstantInt(&divisor)) ||
+         divisor == 0))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d requires None or a nonzero constant divisor_override");
+
+    const bool hasBatch = inputTy.getRank() == 5;
+    int64_t batchChannels;
+    if (llvm::MulOverflow(hasBatch ? inputTy.getDimSize(0) : int64_t{1},
+                          inputTy.getDimSize(inputTy.getRank() - 4),
+                          batchChannels))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d batch * channels overflows");
+    // Conv3D uses tensor extents, not Gather's i32 flattened spatial indices.
+    // TOSA tensor_size_t must represent the promoted FP32 byte count too.
+    auto fitsTensorSize = [](ArrayRef<int64_t> shape) {
+      int64_t elements = 1;
+      for (int64_t dim : shape)
+        if (dim <= 0 || llvm::MulOverflow(elements, dim, elements))
+          return false;
+      int64_t bytes;
+      return !llvm::MulOverflow(elements, static_cast<int64_t>(sizeof(float)),
+                                bytes) &&
+             static_cast<uint64_t>(bytes) <= std::numeric_limits<size_t>::max();
+    };
+    if (!fitsTensorSize(inputTy.getShape()))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d input tensor size overflows");
+
+    auto spatialShape = inputTy.getShape().take_back(3);
+    SmallVector<int64_t, 3> outputShape;
+    SmallVector<int64_t, 3> sliceSize, paddedShape;
+    SmallVector<int64_t, 6> convPadding;
+    bool fullCountedWindows = true;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      int64_t length = spatialShape[axis];
+      int64_t inputEnd, padded, span, out;
+      if (llvm::AddOverflow(length, padding[axis], inputEnd) ||
+          llvm::AddOverflow(inputEnd, padding[axis], padded) ||
+          llvm::SubOverflow(padded, kernel[axis], span))
+        return rewriter.notifyMatchFailure(op, "AvgPool3d padding overflows");
+      int64_t quotient = ceilMode ? llvm::divideCeilSigned(span, stride[axis])
+                                  : llvm::divideFloorSigned(span, stride[axis]);
+      if (llvm::AddOverflow(quotient, int64_t{1}, out))
+        return rewriter.notifyMatchFailure(
+            op, "AvgPool3d output dimension overflows");
+      // Ceil mode may produce a final window that starts in the trailing
+      // padding. Its start in input coordinates is (out - 1) * stride -
+      // padding. Exclude that window when its start is at or beyond the input
+      // length.
+      if (ceilMode && out > 0 && out - 1 > (inputEnd - 1) / stride[axis])
+        --out;
+      if (out <= 0)
+        return rewriter.notifyMatchFailure(op,
+                                           "AvgPool3d output must be positive");
+      outputShape.push_back(out);
+
+      int64_t lastOffset, covered, lastStart, end, trailing;
+      if (llvm::MulOverflow(out - 1, stride[axis], lastOffset) ||
+          llvm::AddOverflow(lastOffset, kernel[axis], covered) ||
+          llvm::SubOverflow(lastOffset, padding[axis], lastStart) ||
+          llvm::SubOverflow(covered, padding[axis], end) ||
+          llvm::SubOverflow(end, length, trailing))
+        return rewriter.notifyMatchFailure(op,
+                                           "AvgPool3d window extent overflows");
+      // Starts increase monotonically. Checking the endpoint windows also
+      // validates the constant-divisor path without visiting every window.
+      if (kernel[axis] - padding[axis] <= 0 ||
+          std::min(end, length) <= std::max(lastStart, int64_t{0}))
+        return rewriter.notifyMatchFailure(op,
+                                           "AvgPool3d window must be nonempty");
+      sliceSize.push_back(std::min(length, end));
+      paddedShape.push_back(covered);
+      convPadding.push_back(padding[axis]);
+      convPadding.push_back(std::max(int64_t{0}, trailing));
+      fullCountedWindows &= covered <= padded;
+    }
+
+    int64_t kernelVolume = 1;
+    for (int64_t extent : kernel)
+      if (llvm::MulOverflow(kernelVolume, extent, kernelVolume))
+        return rewriter.notifyMatchFailure(op,
+                                           "AvgPool3d kernel size overflows");
+    SmallVector<int64_t> convOutputShape = {batchChannels, outputShape[0],
+                                            outputShape[1], outputShape[2], 1};
+    SmallVector<int64_t> convPaddedShape = {batchChannels, paddedShape[0],
+                                            paddedShape[1], paddedShape[2], 1};
+    if (!fitsTensorSize(kernel))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d kernel tensor size overflows");
+    if (!fitsTensorSize(convOutputShape))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d output tensor size overflows");
+    if (!fitsTensorSize(convPaddedShape))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d padded tensor size overflows");
+    // TOSA serialization stores each dimension and Conv3D pad/stride entry
+    // as i32. The product of the spatial dimensions need not fit in i32.
+    auto fitsI32 = [](int64_t value) {
+      return value <= std::numeric_limits<int32_t>::max();
+    };
+    if (!llvm::all_of(inputTy.getShape(), fitsI32) ||
+        !llvm::all_of(kernel, fitsI32) ||
+        !llvm::all_of(convOutputShape, fitsI32))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d Conv3D tensor dimension exceeds the i32 range");
+    if (!llvm::all_of(stride, fitsI32) || !llvm::all_of(convPadding, fitsI32))
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d Conv3D padding or stride exceeds the i32 range");
+    auto expectedResultTy = dyn_cast<RankedTensorType>(
+        this->getTypeConverter()->convertType(op.getType()));
+    if (!expectedResultTy ||
+        expectedResultTy.getElementType() != originalElementTy ||
+        expectedResultTy.getRank() != inputTy.getRank())
+      return rewriter.notifyMatchFailure(
+          op, "AvgPool3d requires matching input and result element types");
+    SmallVector<int64_t> resultShape(inputTy.getShape());
+    std::copy(outputShape.begin(), outputShape.end(), resultShape.end() - 3);
+    for (auto [actual, expected] :
+         llvm::zip(resultShape, expectedResultTy.getShape()))
+      if (!ShapedType::isDynamic(expected) && actual != expected)
+        return rewriter.notifyMatchFailure(op,
+                                           "AvgPool3d result shape mismatch");
+
+    // Overrides and full counted windows have a provably constant divisor.
+    // Keep partial-window counts for padding exclusion and ceil-mode tails.
+    std::optional<float> uniformReciprocal;
+    SmallVector<float> reciprocalDivisors;
+    bool noPadding = llvm::all_of(padding, [](int64_t p) { return p == 0; });
+    if (hasOverride || (fullCountedWindows && (countIncludePad || noPadding))) {
+      int64_t windowDivisor = hasOverride ? divisor : kernelVolume;
+      uniformReciprocal = 1.0f / static_cast<float>(windowDivisor);
+    } else {
+      for (int64_t od = 0; od < outputShape[0]; ++od) {
+        for (int64_t oh = 0; oh < outputShape[1]; ++oh) {
+          for (int64_t ow = 0; ow < outputShape[2]; ++ow) {
+            std::array<int64_t, 3> position = {od, oh, ow};
+            int64_t validCount = 1;
+            int64_t paddedCount = 1;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+              int64_t start, end, inputEnd;
+              if (llvm::MulOverflow(position[axis], stride[axis], start) ||
+                  llvm::SubOverflow(start, padding[axis], start) ||
+                  llvm::AddOverflow(start, kernel[axis], end) ||
+                  llvm::AddOverflow(spatialShape[axis], padding[axis],
+                                    inputEnd))
+                return rewriter.notifyMatchFailure(
+                    op, "AvgPool3d divisor window overflows");
+              // Count requested padding, excluding the ceil-mode extension.
+              end = std::min(end, inputEnd);
+              int64_t valid = std::min(end, spatialShape[axis]) -
+                              std::max(start, int64_t{0});
+              int64_t counted;
+              if (valid <= 0)
+                return rewriter.notifyMatchFailure(
+                    op, "AvgPool3d window must be nonempty");
+              if (llvm::SubOverflow(end, start, counted) ||
+                  llvm::MulOverflow(validCount, valid, validCount) ||
+                  llvm::MulOverflow(paddedCount, counted, paddedCount))
+                return rewriter.notifyMatchFailure(
+                    op, "AvgPool3d divisor overflows");
+            }
+            int64_t windowDivisor = countIncludePad ? paddedCount : validCount;
+            reciprocalDivisors.push_back(1.0f /
+                                         static_cast<float>(windowDivisor));
+          }
+        }
+      }
+      if (llvm::all_of(reciprocalDivisors, [&](float value) {
+            return value == reciprocalDivisors.front();
+          }))
+        uniformReciprocal = reciprocalDivisors.front();
+    }
+
+    SmallVector<int64_t> inputShape(inputTy.getShape());
+    // Keep accumulation and divisor scaling in FP32; round only
+    // once when converting the final result back to the original dtype.
+    Type elementTy = rewriter.getF32Type();
+    if (originalElementTy != elementTy) {
+      auto promoted =
+          tosa::tosaCastTensorToType(rewriter, input, inputTy.clone(elementTy));
+      if (!promoted)
+        return rewriter.notifyMatchFailure(op,
+                                           "failed to promote AvgPool3d input");
+      input = *promoted;
+    }
+
+    // 2. Normalize to NCDHW.
+    if (!hasBatch) {
+      inputShape.insert(inputShape.begin(), 1);
+      input = reshapeTensor(input, inputShape, elementTy, rewriter, loc);
+    }
+
+    const int64_t d = inputShape[2];
+    const int64_t h = inputShape[3];
+    const int64_t w = inputShape[4];
+
+    // Fold N and C into the convolution batch: each channel is independent.
+    SmallVector<int64_t> convInputShape = {batchChannels, d, h, w, 1};
+    Value convInput =
+        reshapeTensor(input, convInputShape, elementTy, rewriter, loc);
+    SmallVector<int64_t> sliceShape = convInputShape;
+    bool needsCrop = false;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      sliceShape[axis + 1] = sliceSize[axis];
+      needsCrop |= sliceSize[axis] != spatialShape[axis];
+    }
+    if (needsCrop) {
+      auto sliceTy = RankedTensorType::get(sliceShape, elementTy);
+      convInput = tosa::SliceOp::create(
+          rewriter, loc, sliceTy, convInput,
+          tosa::getTosaConstShape(rewriter, loc, {0, 0, 0, 0, 0}),
+          tosa::getTosaConstShape(rewriter, loc, sliceShape));
+    }
+
+    auto weightTy = RankedTensorType::get(
+        {1, kernel[0], kernel[1], kernel[2], 1}, elementTy);
+    Value weight = tosa::ConstOp::create(
+        rewriter, loc, weightTy,
+        DenseElementsAttr::get(weightTy, rewriter.getF32FloatAttr(1.0f)));
+    auto zeroTy = RankedTensorType::get({1}, elementTy);
+    Value zero = tosa::ConstOp::create(
+        rewriter, loc, zeroTy,
+        DenseElementsAttr::get(zeroTy, rewriter.getF32FloatAttr(0.0f)));
+    auto sumTy = RankedTensorType::get(convOutputShape, elementTy);
+    auto sum = tosa::Conv3DOp::create(
+        rewriter, loc, sumTy, convInput, weight, zero, zero, zero,
+        rewriter.getDenseI64ArrayAttr(convPadding),
+        rewriter.getDenseI64ArrayAttr(stride),
+        rewriter.getDenseI64ArrayAttr({1, 1, 1}), TypeAttr::get(elementTy));
+    sum.setLocalBound(true);
+
+    // TOSA has no floating-point divide. Reciprocal multiplication can still
+    // differ from a directly rounded FP32 division.
+    SmallVector<int64_t> scaleShape =
+        uniformReciprocal
+            ? SmallVector<int64_t>{1, 1, 1, 1, 1}
+            : SmallVector<int64_t>{1, outputShape[0], outputShape[1],
+                                   outputShape[2], 1};
+    auto scaleTy = RankedTensorType::get(scaleShape, elementTy);
+    auto scaleAttr =
+        uniformReciprocal
+            ? DenseElementsAttr::get(
+                  scaleTy, rewriter.getF32FloatAttr(*uniformReciprocal))
+            : DenseElementsAttr::get(scaleTy,
+                                     ArrayRef<float>(reciprocalDivisors));
+    Value scale = tosa::ConstOp::create(rewriter, loc, scaleTy, scaleAttr);
+    Value result = tosa::createMulOpAndCast(rewriter, op, sumTy, sum, scale, 0);
+    // CPU eager adds the normalized FP32 value into a +0 output slot. Match
+    // its zero sign before narrowing, which can itself create negative zero.
+    auto positiveZeroTy = RankedTensorType::get({1, 1, 1, 1, 1}, elementTy);
+    Value positiveZero = tosa::ConstOp::create(
+        rewriter, loc, positiveZeroTy,
+        DenseElementsAttr::get(positiveZeroTy, rewriter.getF32FloatAttr(0.0f)));
+    Value isZero = tosa::EqualOp::create(
+        rewriter, loc, sumTy.clone(rewriter.getI1Type()), result, positiveZero);
+    result = tosa::SelectOp::create(rewriter, loc, sumTy, isZero, positiveZero,
+                                    result);
+    result = reshapeTensor(result, resultShape, elementTy, rewriter, loc);
+    if (originalElementTy != elementTy) {
+      auto casted = tosa::tosaCastTensorToType(
+          rewriter, result,
+          cast<RankedTensorType>(result.getType()).clone(originalElementTy));
+      if (!casted)
+        return rewriter.notifyMatchFailure(op,
+                                           "failed to cast AvgPool3d result");
+      result = *casted;
+    }
+    rewriter.replaceOpWithNewOp<tensor::CastOp>(op, expectedResultTy, result);
+    return success();
+  }
+};
+
 class ConvertAtenAvgPool2dOp
     : public ConvertAtenPoolingBaseOp<AtenAvgPool2dOp, tosa::AvgPool2dOp> {
 public:
   using ConvertAtenPoolingBaseOp<AtenAvgPool2dOp,
                                  tosa::AvgPool2dOp>::ConvertAtenPoolingBaseOp;
+
+  LogicalResult
+  matchAndRewriteImpl(AtenAvgPool2dOp op, OpAdaptor adaptor,
+                      ConversionPatternRewriter &rewriter) const override {
+    if (isa<Torch::NoneType>(op.getDivisorOverride().getType()))
+      return ConvertAtenPoolingBaseOp<
+          AtenAvgPool2dOp, tosa::AvgPool2dOp>::matchAndRewriteImpl(op, adaptor,
+                                                                   rewriter);
+
+    int64_t divisor;
+    if (!matchPattern(op.getDivisorOverride(), m_TorchConstantInt(&divisor)) ||
+        divisor == 0)
+      return rewriter.notifyMatchFailure(
+          op, "avg_pool2d requires a nonzero constant divisor_override");
+
+    Value self = adaptor.getSelf();
+    auto inputTy = dyn_cast<RankedTensorType>(self.getType());
+    if (!inputTy || !inputTy.hasStaticShape() ||
+        (inputTy.getRank() != 3 && inputTy.getRank() != 4) ||
+        llvm::any_of(inputTy.getShape(), [](int64_t d) { return d <= 0; }))
+      return rewriter.notifyMatchFailure(
+          op, "avg_pool2d divisor_override requires a positive static rank-3 "
+              "or rank-4 input");
+    Type elementTy = inputTy.getElementType();
+    if (!elementTy.isF32() && !elementTy.isF16() && !elementTy.isBF16())
+      return rewriter.notifyMatchFailure(
+          op, "avg_pool2d divisor_override requires f32, f16, or bf16 input");
+
+    SmallVector<int64_t> kernel, stride, padding;
+    bool ceilMode;
+    if (!matchPattern(op.getKernelSize(), m_TorchListOfConstantInts(kernel)) ||
+        !matchPattern(op.getStride(), m_TorchListOfConstantInts(stride)) ||
+        !matchPattern(op.getPadding(), m_TorchListOfConstantInts(padding)) ||
+        !matchPattern(op.getCeilMode(), m_TorchConstantBool(&ceilMode)))
+      return rewriter.notifyMatchFailure(
+          op,
+          "avg_pool2d divisor_override requires constant pooling parameters");
+    if (stride.empty())
+      stride = kernel;
+    auto normalizePair = [](SmallVectorImpl<int64_t> &values) {
+      if (values.size() == 1)
+        values.push_back(values.front());
+      return values.size() == 2;
+    };
+    if (!normalizePair(kernel) || !normalizePair(stride) ||
+        !normalizePair(padding) ||
+        llvm::any_of(kernel, [](int64_t v) { return v <= 0; }) ||
+        llvm::any_of(stride, [](int64_t v) { return v <= 0; }) ||
+        padding[0] < 0 || padding[1] < 0 || padding[0] > kernel[0] / 2 ||
+        padding[1] > kernel[1] / 2)
+      return rewriter.notifyMatchFailure(
+          op,
+          "avg_pool2d divisor_override requires valid 2D pooling parameters");
+
+    int64_t rank = inputTy.getRank();
+    SmallVector<int64_t> resultShape(inputTy.getShape());
+    SmallVector<int64_t> paddedShape(inputTy.getShape());
+    SmallVector<int64_t, 2> sliceSize;
+    SmallVector<int64_t, 4> poolPad;
+    for (int64_t axis = 0; axis < 2; ++axis) {
+      int64_t dim = inputTy.getDimSize(rank - 2 + axis);
+      int64_t padded;
+      if (llvm::AddOverflow(dim, padding[axis], padded) ||
+          llvm::AddOverflow(padded, padding[axis], padded))
+        return rewriter.notifyMatchFailure(
+            op, "avg_pool2d divisor_override padding overflows");
+      int64_t numerator = padded - kernel[axis];
+      int64_t output = numerator / stride[axis] + 1;
+      int64_t remainder = numerator % stride[axis];
+      if (ceilMode && remainder > 0)
+        ++output;
+      if (!ceilMode && remainder < 0)
+        --output;
+      if (ceilMode && output > 0 &&
+          output - 1 > (dim + padding[axis] - 1) / stride[axis])
+        --output;
+      if (output <= 0)
+        return rewriter.notifyMatchFailure(
+            op,
+            "avg_pool2d divisor_override requires positive output dimensions");
+
+      int64_t covered;
+      if (llvm::MulOverflow(output - 1, stride[axis], covered) ||
+          llvm::AddOverflow(covered, kernel[axis], covered))
+        return rewriter.notifyMatchFailure(
+            op, "avg_pool2d divisor_override window extent overflows");
+      // Make the last window end at the padded input boundary required by TOSA.
+      // The override makes count_include_pad irrelevant, including ceil tails.
+      int64_t tail = covered - padding[axis];
+      sliceSize.push_back(std::min(dim, tail));
+      poolPad.push_back(padding[axis]);
+      poolPad.push_back(std::max(int64_t{0}, tail - dim));
+      resultShape[rank - 2 + axis] = output;
+      paddedShape[rank - 2 + axis] = covered;
+    }
+
+    auto resultTy = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op.getType()));
+    if (!resultTy || resultTy.getElementType() != elementTy ||
+        !llvm::equal(resultTy.getShape(), resultShape))
+      return rewriter.notifyMatchFailure(
+          op, "avg_pool2d divisor_override requires a matching static result");
+    int64_t batch = rank == 4 ? inputTy.getDimSize(0) : 1;
+    int64_t channels = inputTy.getDimSize(rank - 3);
+    SmallVector<int64_t> weightShape{kernel[0], kernel[1], channels, 1};
+    auto fitsTensorSize = [](ArrayRef<int64_t> shape) {
+      int64_t elements = 1;
+      for (int64_t dim : shape)
+        if (llvm::MulOverflow(elements, dim, elements))
+          return false;
+      return static_cast<uint64_t>(elements) <=
+             std::numeric_limits<size_t>::max() / sizeof(float);
+    };
+    if (!fitsTensorSize(inputTy.getShape()) || !fitsTensorSize(resultShape) ||
+        !fitsTensorSize(paddedShape) || !fitsTensorSize(weightShape))
+      return rewriter.notifyMatchFailure(
+          op, "avg_pool2d divisor_override tensor size overflows");
+
+    Location loc = op.getLoc();
+    Type f32 = rewriter.getF32Type();
+    Value input = transposePoolingInputToHwc(op, rewriter, self);
+    SmallVector<int64_t> inputShape{batch, inputTy.getDimSize(rank - 2),
+                                    inputTy.getDimSize(rank - 1), channels};
+    if (rank == 3)
+      input = reshapeTensor(input, inputShape, elementTy, rewriter, loc);
+    SmallVector<int64_t> slicedShape{batch, sliceSize[0], sliceSize[1],
+                                     channels};
+    if (inputShape != slicedShape)
+      input = tosa::SliceOp::create(
+          rewriter, loc, RankedTensorType::get(slicedShape, elementTy), input,
+          tosa::getTosaConstShape(rewriter, loc, {0, 0, 0, 0}),
+          tosa::getTosaConstShape(rewriter, loc, slicedShape));
+    input = tosa::tosaCastTensorToType(rewriter, input,
+                                       RankedTensorType::get(slicedShape, f32))
+                .value();
+
+    // Sum directly instead of rescaling an already rounded average. Keep both
+    // accumulation and division in f32, narrowing only the final result.
+    Value weight =
+        tosa::getSplatConstTensor<float>(rewriter, op, 1.0f, weightShape)
+            .value();
+    Value bias =
+        tosa::getSplatConstTensor<float>(rewriter, op, 0.0f, {channels})
+            .value();
+    Value zeroPoint =
+        tosa::getConstTensor<float>(rewriter, op, 0.0f, {1}).value();
+    auto pooledTy = RankedTensorType::get(
+        {batch, resultShape[rank - 2], resultShape[rank - 1], channels}, f32);
+    Value sum = tosa::DepthwiseConv2DOp::create(
+        rewriter, loc, pooledTy, input, weight, bias, zeroPoint, zeroPoint,
+        rewriter.getDenseI64ArrayAttr(poolPad),
+        rewriter.getDenseI64ArrayAttr(stride),
+        rewriter.getDenseI64ArrayAttr({1, 1}), TypeAttr::get(f32));
+    Value reciprocal =
+        tosa::getConstTensor<float>(
+            rewriter, op, 1.0f / static_cast<float>(divisor), {1, 1, 1, 1})
+            .value();
+    Value result = tosa::createMulOpAndCast(rewriter, op, pooledTy, sum,
+                                            reciprocal, /*shift=*/0);
+    result = transposePoolingOutputToChw(op, rewriter, result);
+    if (rank == 3)
+      result = reshapeTensor(result, resultShape, f32, rewriter, loc);
+    rewriter.replaceOp(
+        op, tosa::tosaCastTensorToType(rewriter, result, resultTy).value());
+    return success();
+  }
+
   LogicalResult processInputs(AtenAvgPool2dOp op, OpAdaptor adaptor,
                               ConversionPatternRewriter &rewriter, Value &input,
                               DenseI64ArrayAttr &kernel,
                               DenseI64ArrayAttr &stride, DenseI64ArrayAttr &pad,
                               Type &outputTy) const override {
     auto self = adaptor.getSelf();
-
-    // Currently, we can not represent `divisor_override` with the existing TOSA
-    // AvgPool2d specification. Without the below check, we produce silent wrong
-    // answers (SWA) when the `divisor_override` value is other than `None.`
-    if (!isa<Torch::NoneType>(op.getDivisorOverride().getType())) {
-      return rewriter.notifyMatchFailure(
-          op, "Unsupported `divisor_override` value, for tosa AvgPool2dOp "
-              "`divisor_override` value should be `None`.");
-    }
 
     SmallVector<int64_t, 2> dilationArray{1, 1};
     SmallVector<int64_t, 4> explicitNHWCPad;
@@ -8386,9 +10750,9 @@ public:
           op, "Shape must not have a dimension of size zero");
     }
 
-    SmallVector<int32_t> values(size, fillVal);
     auto constOp =
-        tosa::getConstTensor<int32_t>(rewriter, op, values, shape).value();
+        tosa::getSplatConstTensor<int32_t>(rewriter, op, fillVal, shape)
+            .value();
 
     auto result =
         tosa::tosaCastTensorToType(rewriter, constOp, outType).value();
@@ -8576,11 +10940,7 @@ LogicalResult ConvertAtenOp<AtenConstantPadNdOp>::matchAndRewriteImpl(
   auto selfElemTy = selfTy.getElementType();
   int64_t rank = selfTy.getRank();
 
-  // START the code snippet from
-  // lib/Conversion/TorchToLinalg/TensorConstructors.cpp (see:
-  // ConvertAtenConstantPadNdOp) Pattern match against the op's original
-  // operands, because otherwise we will get the lowered version of the operands
-  // which is harder to pattern match.
+  // Read the constant pad amounts from the original torch operand.
   SmallVector<int64_t> padInts;
   if (!matchPattern(op.getPad(), m_TorchListOfConstantInts(padInts)))
     return rewriter.notifyMatchFailure(op,
@@ -8588,30 +10948,38 @@ LogicalResult ConvertAtenOp<AtenConstantPadNdOp>::matchAndRewriteImpl(
   uint64_t padRank = padInts.size() / 2;
   if (padRank * 2 != padInts.size())
     return rewriter.notifyMatchFailure(op, "pad range size is not even");
-  if (rank < 0 || padRank > (uint64_t)rank)
+  if (padRank > (uint64_t)rank)
     return rewriter.notifyMatchFailure(op, "padding exceeds tensor rank");
 
   // Initialize low/high paddings with 0 for all the dims.
   SmallVector<int64_t> lowPadding(/*Size=*/rank, /*Value=*/0);
   SmallVector<int64_t> highPadding(/*Size=*/rank, /*Value=*/0);
-  // Add the requested padding - note op.pad() is highest dim first ordered
-  // pairs of low,high.
+  // The pad list holds (low, high) pairs starting from the last dim.
   for (uint64_t i = 0; i < padRank; ++i) {
     lowPadding[rank - i - 1] = padInts[i * 2];
     highPadding[rank - i - 1] = padInts[i * 2 + 1];
   }
-  // END the code snippet from
-  // lib/Conversion/TorchToLinalg/TensorConstructors.cpp (see:
-  // ConvertAtenConstantPadNdOp)
 
-  llvm::SmallVector<int64_t> translatePadsList;
-
-  for (unsigned int i = 0; i < rank; i++) {
-    translatePadsList.push_back(lowPadding[i]);
-    translatePadsList.push_back(highPadding[i]);
+  // A negative amount crops instead of padding.
+  SmallVector<int64_t> sliceStart(rank, 0);
+  SmallVector<int64_t> sliceSize(selfTy.getShape());
+  bool needsCrop = false;
+  for (int64_t i = 0; i < rank; ++i) {
+    int64_t lowCrop = std::max<int64_t>(-lowPadding[i], 0);
+    int64_t highCrop = std::max<int64_t>(-highPadding[i], 0);
+    if (lowCrop == 0 && highCrop == 0)
+      continue;
+    if (selfTy.isDynamicDim(i))
+      return rewriter.notifyMatchFailure(op, "cropping requires a static dim");
+    sliceStart[i] = lowCrop;
+    sliceSize[i] -= lowCrop + highCrop;
+    if (sliceSize[i] <= 0)
+      return rewriter.notifyMatchFailure(
+          op, "expected cropping to leave a non-empty dim");
+    needsCrop = true;
+    lowPadding[i] += lowCrop;
+    highPadding[i] += highCrop;
   }
-
-  Value padsList1 = tosa::getTosaConstShape(rewriter, loc, translatePadsList);
 
   Value padValue = adaptor.getValue();
   Operation *padOp = padValue.getDefiningOp();
@@ -8623,6 +10991,23 @@ LogicalResult ConvertAtenOp<AtenConstantPadNdOp>::matchAndRewriteImpl(
     return rewriter.notifyMatchFailure(
         op, "Pad value needs to be a scalar constant for conversion to "
             "TOSA pad operation");
+
+  if (needsCrop) {
+    Value start = tosa::getTosaConstShape(rewriter, loc, sliceStart);
+    Value size = tosa::getTosaConstShape(rewriter, loc, sliceSize);
+    self = tosa::SliceOp::create(rewriter, loc,
+                                 RankedTensorType::get(sliceSize, selfElemTy),
+                                 self, start, size);
+  }
+
+  llvm::SmallVector<int64_t> translatePadsList;
+
+  for (unsigned int i = 0; i < rank; i++) {
+    translatePadsList.push_back(lowPadding[i]);
+    translatePadsList.push_back(highPadding[i]);
+  }
+
+  Value padsList1 = tosa::getTosaConstShape(rewriter, loc, translatePadsList);
 
   padTensor = tosa::ReshapeOp::create(
       rewriter, op->getLoc(), RankedTensorType::get({1}, selfElemTy), padTensor,
@@ -8740,7 +11125,7 @@ ConvertAtenOp<Aten__InterpolateSizeListScaleListOp>::matchAndRewriteImpl(
     outputWidth = inputShape[3] * scaleFactor[1];
 
   } else {
-    if (!isa<Torch::NoneType>(op.getSize().getType()))
+    if (isa<Torch::NoneType>(op.getSize().getType()))
       return rewriter.notifyMatchFailure(
           op, "Scale factor and size are both absent!");
 
@@ -8805,11 +11190,11 @@ ConvertAtenOp<Aten__InterpolateSizeListScaleListOp>::matchAndRewriteImpl(
   return success();
 }
 
-// Template to create supporting tril mask tensor for aten.tril
+// Template to create supporting mask tensor for aten.tril/triu
 template <typename T>
-Value createTrilMask(PatternRewriter &rewriter, Operation *op,
-                     ArrayRef<int64_t> shape, int64_t h, int64_t w,
-                     int64_t diagonal) {
+Value createTrilOrTriuMask(PatternRewriter &rewriter, Operation *op,
+                           ArrayRef<int64_t> shape, int64_t h, int64_t w,
+                           int64_t diagonal, bool isTril) {
   SmallVector<T> vec;
 
   for (int64_t i = 0; i < h; i++) {
@@ -8817,7 +11202,8 @@ Value createTrilMask(PatternRewriter &rewriter, Operation *op,
       // Positive diagonal value includes as many diagonals above the main
       // diagonal, while negative diagonal value excludes as many diagonals
       // below the main diagonal.
-      if (i >= j - diagonal) {
+      auto cmp = isTril ? i >= j - diagonal : i <= j - diagonal;
+      if (cmp) {
         vec.push_back(static_cast<T>(1));
       } else {
         vec.push_back(static_cast<T>(0));
@@ -8828,13 +11214,10 @@ Value createTrilMask(PatternRewriter &rewriter, Operation *op,
   return tosa::getConstTensor<T>(rewriter, op, vec, shape).value();
 }
 
-// Legalization for aten.tril
-template <>
-LogicalResult ConvertAtenOp<AtenTrilOp>::matchAndRewriteImpl(
-    AtenTrilOp op, OpAdaptor adaptor,
-    ConversionPatternRewriter &rewriter) const {
-  auto self = adaptor.getSelf();
-
+template <typename AtenOpT>
+LogicalResult convertTrilOrTriu(AtenOpT op, Value self, Value diagonalVal,
+                                bool isTril, const TypeConverter *typeConverter,
+                                ConversionPatternRewriter &rewriter) {
   // Not a ranked tensor type
   auto selfType = dyn_cast<RankedTensorType>(self.getType());
   if (!selfType)
@@ -8851,27 +11234,33 @@ LogicalResult ConvertAtenOp<AtenTrilOp>::matchAndRewriteImpl(
     return rewriter.notifyMatchFailure(
         op, "Currently only static shapes are supported");
 
-  const TypeConverter *typeConverter = this->getTypeConverter();
   RankedTensorType resultType = cast<RankedTensorType>(
       typeConverter->convertType(op->getResult(0).getType()));
   if (!resultType)
     return rewriter.notifyMatchFailure(op, "Result type cannot be empty");
 
+  // clang-format off
   // Get height, width of input tensor, and diagonal arg to create
   // a const mask tensor to multiply with input.
   // This mask tensor has the same height and width of input tensor
-  // and consists of 1's for the lower triangle part and 0's for the rest.
-  // For example, with h=4, w=6, diagonal=1:
+  // and consists of 1's for the lower/higher triangle part and 0's for the rest.
+  // For tril with h=4, w=6, diagonal=1:
   // tensor([[1, 1, 0, 0, 0, 0],
   //         [1, 1, 1, 0, 0, 0],
   //         [1, 1, 1, 1, 0, 0],
   //         [1, 1, 1, 1, 1, 0]])
+  // For triu with h=4, w=6, diagonal=1:
+  // tensor([[0, 1, 1, 1, 1, 1],
+  //         [0, 0, 1, 1, 1, 1],
+  //         [0, 0, 0, 1, 1, 1],
+  //         [0, 0, 0, 0, 1, 1]])
+  // clang-format on
   auto selfShape = selfType.getShape();
   int64_t h = selfShape[selfRank - 2];
   int64_t w = selfShape[selfRank - 1];
   int64_t diagonal;
 
-  if (!matchPattern(op.getDiagonal(), m_TorchConstantInt(&diagonal)))
+  if (!matchPattern(diagonalVal, m_TorchConstantInt(&diagonal)))
     return rewriter.notifyMatchFailure(op, "Diagonal value is not an integer");
 
   // Define shape for mask tensor based on rank
@@ -8881,37 +11270,43 @@ LogicalResult ConvertAtenOp<AtenTrilOp>::matchAndRewriteImpl(
   maskShape.push_back(h);
   maskShape.push_back(w);
 
-  Value trilMask = TypeSwitch<Type, Value>(resultType.getElementType())
-                       .Case<mlir::FloatType>([&](auto) {
-                         return createTrilMask<float>(rewriter, op, maskShape,
-                                                      h, w, diagonal);
-                       })
-                       .Case<mlir::IntegerType>([&](auto intType) {
-                         switch (intType.getWidth()) {
-                         case 1:
-                           return createTrilMask<bool>(rewriter, op, maskShape,
-                                                       h, w, diagonal);
-                         case 32:
-                           return createTrilMask<int32_t>(
-                               rewriter, op, maskShape, h, w, diagonal);
-                         case 64:
-                           return createTrilMask<int64_t>(
-                               rewriter, op, maskShape, h, w, diagonal);
-                         }
-                         llvm_unreachable("Invalid integer width");
-                       });
+  // Use tosa.select(bool_mask, self, zeros) for all element types.
+  // tosa.mul would propagate NaN for float inputs (NaN * 0.0 = NaN, not 0.0).
+  Value boolMask = createTrilOrTriuMask<bool>(rewriter, op, maskShape, h, w,
+                                              diagonal, isTril);
 
-  if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), self, trilMask)
+  if (mlir::tosa::EqualizeRanks(rewriter, op->getLoc(), self, boolMask)
           .failed())
     return rewriter.notifyMatchFailure(
         op, "Failed to equalize ranks among operands and result");
 
-  auto result =
-      tosa::createMulOpAndCast(rewriter, op, resultType, self, trilMask,
-                               /*shift=*/0);
-  rewriter.replaceOp(op, result.getResult());
+  auto zerosAttr = rewriter.getZeroAttr(resultType);
+  Value zeros = tosa::ConstOp::create(rewriter, op->getLoc(), resultType,
+                                      cast<ElementsAttr>(zerosAttr));
+  Value result = tosa::SelectOp::create(rewriter, op->getLoc(), resultType,
+                                        boolMask, self, zeros)
+                     .getResult();
+  rewriter.replaceOp(op, result);
 
   return success();
+}
+
+// Legalization for aten.triu
+template <>
+LogicalResult ConvertAtenOp<AtenTriuOp>::matchAndRewriteImpl(
+    AtenTriuOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  return convertTrilOrTriu(op, adaptor.getSelf(), op.getDiagonal(),
+                           /*isTril=*/false, getTypeConverter(), rewriter);
+}
+
+// Legalization for aten.tril
+template <>
+LogicalResult ConvertAtenOp<AtenTrilOp>::matchAndRewriteImpl(
+    AtenTrilOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  return convertTrilOrTriu(op, adaptor.getSelf(), op.getDiagonal(),
+                           /*isTril=*/true, getTypeConverter(), rewriter);
 }
 
 // Legalization for aten.flip
@@ -9265,40 +11660,29 @@ LogicalResult ConvertAtenOp<AtenDiagEmbedOp>::matchAndRewriteImpl(
   zeroShape.push_back(diagSize + offset);
   zeroShape.push_back(diagSize + offset);
 
-  int64_t numElemOfZeroTensor = 1;
-  for (int64_t &d : zeroShape)
-    numElemOfZeroTensor *= d;
-
-  Value zero =
-      TypeSwitch<Type, Value>(selfElemTy)
-          .Case<mlir::FloatType>([&](auto) {
-            return tosa::getConstTensor<float>(
-                       rewriter, op, SmallVector<float>(numElemOfZeroTensor, 0),
-                       zeroShape)
-                .value();
-          })
-          .Case<mlir::IntegerType>([&](auto intType) {
-            switch (intType.getWidth()) {
-            case 1:
-              return tosa::getConstTensor<bool>(
-                         rewriter, op,
-                         SmallVector<bool>(numElemOfZeroTensor, 0), zeroShape)
-                  .value();
-            case 32:
-              return tosa::getConstTensor<int32_t>(
-                         rewriter, op,
-                         SmallVector<int32_t>(numElemOfZeroTensor, 0),
-                         zeroShape)
-                  .value();
-            case 64:
-              return tosa::getConstTensor<int64_t>(
-                         rewriter, op,
-                         SmallVector<int64_t>(numElemOfZeroTensor, 0),
-                         zeroShape)
-                  .value();
-            }
-            llvm_unreachable("Invalid integer width");
-          });
+  Value zero = TypeSwitch<Type, Value>(selfElemTy)
+                   .Case<mlir::FloatType>([&](auto) {
+                     return tosa::getSplatConstTensor<float>(rewriter, op, 0.0f,
+                                                             zeroShape)
+                         .value();
+                   })
+                   .Case<mlir::IntegerType>([&](auto intType) {
+                     switch (intType.getWidth()) {
+                     case 1:
+                       return tosa::getSplatConstTensor<bool>(rewriter, op,
+                                                              false, zeroShape)
+                           .value();
+                     case 32:
+                       return tosa::getSplatConstTensor<int32_t>(rewriter, op,
+                                                                 0, zeroShape)
+                           .value();
+                     case 64:
+                       return tosa::getSplatConstTensor<int64_t>(rewriter, op,
+                                                                 0, zeroShape)
+                           .value();
+                     }
+                     llvm_unreachable("Invalid integer width");
+                   });
 
   // Convert PyTorch index and dim to TensorFlow-style indices
   auto indicesTf = tosa::convertTorchIndexToTfIndices(rewriter, op, zero, index,
@@ -9796,6 +12180,80 @@ LogicalResult ConvertAtenOp<AtenReflectionPad3dOp>::matchAndRewriteImpl(
   return success();
 }
 
+// Legalization for aten.replication_pad1d
+template <>
+LogicalResult ConvertAtenOp<AtenReplicationPad1dOp>::matchAndRewriteImpl(
+    AtenReplicationPad1dOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  Value self = adaptor.getSelf();
+  auto selfType = dyn_cast<RankedTensorType>(self.getType());
+  auto resultType =
+      dyn_cast<RankedTensorType>(getTypeConverter()->convertType(op.getType()));
+  if (!selfType || !selfType.hasStaticShape() || !resultType ||
+      !resultType.hasStaticShape() ||
+      (selfType.getRank() != 2 && selfType.getRank() != 3))
+    return rewriter.notifyMatchFailure(
+        op, "expected static rank-2 or rank-3 input and static result");
+  if (llvm::any_of(selfType.getShape(), [](int64_t size) { return size == 0; }))
+    return rewriter.notifyMatchFailure(op, "empty inputs are not supported");
+
+  SmallVector<int64_t> padding;
+  if (!matchPattern(op.getPadding(), m_TorchListOfConstantInts(padding)) ||
+      padding.size() != 2)
+    return rewriter.notifyMatchFailure(op,
+                                       "expected two constant padding values");
+  if (padding[0] < 0 || padding[1] < 0)
+    return rewriter.notifyMatchFailure(op, "negative padding is not supported");
+
+  SmallVector<int64_t> resultShape(selfType.getShape());
+  int64_t paddedLength;
+  if (llvm::AddOverflow(resultShape.back(), padding[0], paddedLength) ||
+      llvm::AddOverflow(paddedLength, padding[1], paddedLength))
+    return rewriter.notifyMatchFailure(op, "padded length overflows int64");
+  resultShape.back() = paddedLength;
+  if (resultType.getShape() != ArrayRef<int64_t>(resultShape) ||
+      resultType.getElementType() != selfType.getElementType())
+    return rewriter.notifyMatchFailure(op,
+                                       "inconsistent replication pad result");
+  if (padding[0] == 0 && padding[1] == 0) {
+    rewriter.replaceOp(op, self);
+    return success();
+  }
+
+  Location loc = op.getLoc();
+  int64_t rank = selfType.getRank();
+  SmallVector<Value> pieces;
+  // Tile each edge once, avoiding a concat operand for every padded element.
+  auto appendEdge = [&](int64_t offset, int64_t count) {
+    if (count == 0)
+      return;
+    SmallVector<int64_t> start(rank, 0);
+    SmallVector<int64_t> size(selfType.getShape());
+    start.back() = offset;
+    size.back() = 1;
+    auto edgeType = RankedTensorType::get(size, selfType.getElementType());
+    Value edge =
+        tosa::SliceOp::create(rewriter, loc, edgeType, self,
+                              tosa::getTosaConstShape(rewriter, loc, start),
+                              tosa::getTosaConstShape(rewriter, loc, size));
+    if (count != 1) {
+      SmallVector<int64_t> multiples(rank, 1);
+      multiples.back() = count;
+      size.back() = count;
+      auto tiledType = RankedTensorType::get(size, selfType.getElementType());
+      edge = tosa::TileOp::create(
+          rewriter, loc, tiledType, edge,
+          tosa::getTosaConstShape(rewriter, loc, multiples));
+    }
+    pieces.push_back(edge);
+  };
+  appendEdge(0, padding[0]);
+  pieces.push_back(self);
+  appendEdge(selfType.getShape().back() - 1, padding[1]);
+  rewriter.replaceOpWithNewOp<tosa::ConcatOp>(op, resultType, pieces, rank - 1);
+  return success();
+}
+
 // Legalization for aten.replication_pad2d
 template <>
 LogicalResult ConvertAtenOp<AtenReplicationPad2dOp>::matchAndRewriteImpl(
@@ -10219,6 +12677,8 @@ public:
     SmallVector<double> scaleFactors;
     double scalesH;
     double scalesW;
+    bool useExplicitScalesH = false;
+    bool useExplicitScalesW = false;
     int64_t outputHeight;
     int64_t outputWidth;
     if constexpr (std::is_same<AtenOpT, AtenUpsampleNearest2dOp>()) {
@@ -10237,8 +12697,7 @@ public:
         if (!matchPattern(op.getScalesH(), m_TorchConstantFloat(&scalesH)))
           return rewriter.notifyMatchFailure(
               op, "Non-constant height scales not supported");
-
-        scalesH = std::ceil(scalesH);
+        useExplicitScalesH = scalesH > 0.0;
       }
 
       if (isa<Torch::NoneType>(op.getScalesW().getType())) {
@@ -10248,8 +12707,7 @@ public:
         if (!matchPattern(op.getScalesW(), m_TorchConstantFloat(&scalesW)))
           return rewriter.notifyMatchFailure(
               op, "Non-constant width scales not supported");
-
-        scalesW = std::ceil(scalesW);
+        useExplicitScalesW = scalesW > 0.0;
       }
     } else if constexpr (std::is_same<AtenOpT, AtenUpsampleNearest2dVecOp>()) {
       auto isOutputSizeNone =
@@ -10283,15 +12741,30 @@ public:
           return rewriter.notifyMatchFailure(
               op, "Non-constant output size not supported");
 
-        scalesH = std::ceil(scaleFactors[0]);
-        scalesW = std::ceil(scaleFactors[1]);
+        // Preserve explicit scales
+        scalesH = scaleFactors[0];
+        scalesW = scaleFactors[1];
+        useExplicitScalesH = scalesH > 0.0;
+        useExplicitScalesW = scalesW > 0.0;
 
         // Scale values being provided implies that output size values are not
         // provided
-        outputHeight = static_cast<int64_t>(scalesH * selfHeight);
-        outputWidth = static_cast<int64_t>(scalesW * selfWidth);
+        outputHeight = static_cast<int64_t>(std::floor(scalesH * selfHeight));
+        outputWidth = static_cast<int64_t>(std::floor(scalesW * selfWidth));
       }
     }
+
+    // Match PyTorch nearest_idx's same-size and exact-2x compatibility cases
+    // before applying the general explicit-scale sampling formula.
+    // https://github.com/pytorch/pytorch/blob/0fabc3ba44823f257e70ce397d989c8de5e362c1/aten/src/ATen/native/UpSample.h#L339-L358
+    if (outputHeight == selfHeight)
+      scalesH = 1.0;
+    else if (outputHeight == 2 * selfHeight)
+      scalesH = 2.0;
+    if (outputWidth == selfWidth)
+      scalesW = 1.0;
+    else if (outputWidth == 2 * selfWidth)
+      scalesW = 2.0;
 
     // Reshape input
     SmallVector<int64_t> reshapedSelfShape(selfShape.begin(),
@@ -10303,16 +12776,35 @@ public:
         RankedTensorType::get(reshapedSelfShape, selfElemTy), self,
         tosa::getTosaConstShape(rewriter, op->getLoc(), reshapedSelfShape));
 
+    // Match PyTorch nearest_idx's compute_scales_value<float> and the float
+    // multiplication in nearest_neighbor_compute_source_index.
+    // https://github.com/pytorch/pytorch/blob/0fabc3ba44823f257e70ce397d989c8de5e362c1/aten/src/ATen/native/UpSample.h#L258-L268
+    // https://github.com/pytorch/pytorch/blob/0fabc3ba44823f257e70ce397d989c8de5e362c1/aten/src/ATen/native/UpSample.h#L316-L358
+    // Keep output-size calculations above in double precision.
+    float inverseScaleH = useExplicitScalesH
+                              ? static_cast<float>(1.0 / scalesH)
+                              : static_cast<float>(selfHeight) / outputHeight;
+    float inverseScaleW = useExplicitScalesW
+                              ? static_cast<float>(1.0 / scalesW)
+                              : static_cast<float>(selfWidth) / outputWidth;
+
     // Calculate PyTorch-styled gather indices
     SmallVector<int32_t> targetIndicesVec;
     int64_t indexRepeat = std::accumulate(
         selfShape.begin(), selfShape.end() - 2, 1, std::multiplies<int64_t>());
     for (int64_t i = 0; i < indexRepeat; i++) {
       for (int64_t heightIndex = 0; heightIndex < outputHeight; heightIndex++) {
+        int64_t sourceHeight =
+            std::min(static_cast<int64_t>(std::floor(
+                         static_cast<float>(heightIndex) * inverseScaleH)),
+                     selfHeight - 1);
         for (int64_t widthIndex = 0; widthIndex < outputWidth; widthIndex++) {
-          targetIndicesVec.push_back(static_cast<int32_t>(
-              std::floor(heightIndex / scalesH) * selfWidth +
-              std::floor(widthIndex / scalesW)));
+          int64_t sourceWidth =
+              std::min(static_cast<int64_t>(std::floor(
+                           static_cast<float>(widthIndex) * inverseScaleW)),
+                       selfWidth - 1);
+          targetIndicesVec.push_back(
+              static_cast<int32_t>(sourceHeight * selfWidth + sourceWidth));
         }
       }
     }
@@ -11099,6 +13591,118 @@ class ConvertCastEquivalentOp : public TorchToTosaOpConversionPattern<OpTy> {
   }
 };
 
+// Shared arithmetic body for dequantize patterns.
+// Builds the TOSA IR for: (cast(qtensor) - zp) * scale
+// - converter: type converter for materializing per-channel params
+// - qtensor: the quantized integer tensor (already converted to MLIR type)
+// - resultTensorTy: the output float tensor type
+// - zp: the zero_point operand (Torch vtensor or constant, pre-conversion)
+// - scale: the scale operand (Torch vtensor or constant, pre-conversion)
+// - axis: quantization axis (0 for per-tensor)
+// Returns the Value of the final mul result, or failure() on failure.
+static FailureOr<Value>
+emitDequantizeBody(ConversionPatternRewriter &rewriter, Operation *op,
+                   const TypeConverter *converter, Value qtensor,
+                   RankedTensorType resultTensorTy, Value zp, Value scale,
+                   int64_t axis) {
+  auto loc = op->getLoc();
+  int rank = resultTensorTy.getRank();
+  auto elemFpTy = resultTensorTy.getElementType();
+  auto shape = resultTensorTy.getShape();
+
+  // Define intermediate integer calculation type using the same bitwidth
+  // as the output float
+  auto elemIntTy = rewriter.getIntegerType(elemFpTy.getIntOrFloatBitWidth());
+  auto intTensorTy = RankedTensorType::get(shape, elemIntTy);
+
+  // Cast quantized input to intermediate integer type
+  // tosa.cast handles i8 -> i32 extension (as needed)
+  Value intValue = tosa::CastOp::create(rewriter, loc, intTensorTy, qtensor);
+
+  // Helper to align quantization axis for broadcasting
+  auto alignQuantParamRankAndCast = [&](Value quantParam,
+                                        Type targetElemTy) -> Value {
+    // Cast the 1-D tensor to the target element type.
+    auto castedTensor = tosa::CastOp::create(
+        rewriter, loc,
+        cast<RankedTensorType>(quantParam.getType()).clone(targetElemTy),
+        quantParam);
+    auto castedTensorTy = cast<RankedTensorType>(castedTensor.getType());
+
+    // Reshape the 1-D tensor to have the same rank as the input.
+    // This satisfies the TOSA precondition for broadcasting.
+    // e.g., per-channel quantization with axis=1
+    // and input data shape [N, C, H, W]
+    // the quantization param with shape [C] is reshaped to
+    // [1, C, 1, 1] to allow TOSA broadcasting
+    SmallVector<int64_t> reshapeShape(rank, 1);
+    reshapeShape[axis] =
+        castedTensorTy.getShape()[0]; // quantization params is 1D
+    auto reshapeTy = RankedTensorType::get(reshapeShape, targetElemTy);
+    return tosa::ReshapeOp::create(
+        rewriter, loc, reshapeTy, castedTensor,
+        tosa::getTosaConstShape(rewriter, loc, reshapeShape));
+  };
+
+  // Handle Zero Point
+  Value intZp;
+  int64_t zpConst;
+  if (matchPattern(zp, m_TorchConstantInt(&zpConst))) {
+    // Per-tensor case: zero_point is a scalar constant.
+    // Create 0d tensor and equalize rank
+    auto intZpType = RankedTensorType::get({}, elemIntTy);
+    auto intZpAttr = DenseElementsAttr::get(
+        intZpType, rewriter.getIntegerAttr(elemIntTy, zpConst));
+    intZp =
+        tosa::ConstOp::create(rewriter, loc, intZpType, intZpAttr).getResult();
+    if (mlir::tosa::EqualizeRanks(rewriter, loc, intValue, intZp).failed())
+      return rewriter.notifyMatchFailure(
+          op, "Failed to equalize ranks among operands for sub op");
+  } else {
+    // Per-channel case: zero_point is a tensor.
+    // Reshape to match rank and cast it to the intermediate integer type.
+    zp = converter->materializeTargetConversion(
+        rewriter, loc, converter->convertType(zp.getType()), zp);
+    intZp = alignQuantParamRankAndCast(zp, elemIntTy);
+  }
+
+  // Subtract: (value - zero_point)
+  Value subResult =
+      tosa::SubOp::create(rewriter, loc, intValue.getType(), intValue, intZp);
+
+  // Multiply: (value - zero_point) * scale
+  // Both operands is cast to result type
+  Value floatResult =
+      tosa::CastOp::create(rewriter, loc, resultTensorTy, subResult);
+
+  // Handle Scale
+  Value floatScale;
+  double scaleConst;
+  if (matchPattern(scale, m_TorchConstantFloat(&scaleConst))) {
+    // Per-tensor case: scale is a scalar constant.
+    // Create 0d tensor and equalize rank
+    auto scaleType = RankedTensorType::get({}, elemFpTy);
+    auto scaleAttr = DenseElementsAttr::get(
+        scaleType, rewriter.getFloatAttr(elemFpTy, scaleConst));
+    floatScale =
+        tosa::ConstOp::create(rewriter, op->getLoc(), scaleType, scaleAttr);
+    if (mlir::tosa::EqualizeRanks(rewriter, loc, floatResult, floatScale)
+            .failed())
+      return rewriter.notifyMatchFailure(
+          op, "Failed to equalize ranks among operands for mul op");
+  } else {
+    // Per-channel case: scale is a tensor.
+    // Reshape to match rank and cast it to the result float type.
+    scale = converter->materializeTargetConversion(
+        rewriter, loc, converter->convertType(scale.getType()), scale);
+    floatScale = alignQuantParamRankAndCast(scale, elemFpTy);
+  }
+
+  return tosa::createMulOpAndCast(rewriter, op, resultTensorTy, floatResult,
+                                  floatScale, /*shift=*/0)
+      .getResult();
+}
+
 // Legalization for aten.dequantize.tensor/aten.dequantize.self
 template <typename AtenOpT>
 class ConvertDequantizeOp : public TorchToTosaOpConversionPattern<AtenOpT> {
@@ -11109,7 +13713,6 @@ class ConvertDequantizeOp : public TorchToTosaOpConversionPattern<AtenOpT> {
   matchAndRewriteImpl(AtenOpT op, OpAdaptor adaptor,
                       ConversionPatternRewriter &rewriter) const override {
 
-    auto loc = op->getLoc();
     auto converter = this->getTypeConverter();
 
     Value qtensor;
@@ -11132,18 +13735,12 @@ class ConvertDequantizeOp : public TorchToTosaOpConversionPattern<AtenOpT> {
           op, "Multiple dynamic dims is not supported.");
     }
 
-    int rank = qtensorTy.getRank();
-
     // Get result types
     auto resultTensorTy = dyn_cast<RankedTensorType>(
         converter->convertType(op->getResult(0).getType()));
-    // if (!resultTensorTy) {
-    //   return rewriter.notifyMatchFailure(op, "result must be a ranked
-    //   tensor");
-    // }
-
-    auto elemFpTy = resultTensorTy.getElementType();
-    auto shape = resultTensorTy.getShape();
+    if (!resultTensorTy) {
+      return rewriter.notifyMatchFailure(op, "result must be a ranked tensor");
+    }
 
     // Find the quantization params (zero_point, scale, axis) values from
     // the op itself instead of the adaptor (that returns converted values
@@ -11158,128 +13755,33 @@ class ConvertDequantizeOp : public TorchToTosaOpConversionPattern<AtenOpT> {
                                          "could not find quantization params");
     }
 
-    // Define intermediate integer calculation type using the same bitwidth
-    // as the output float
-    auto elemIntTy = rewriter.getIntegerType(elemFpTy.getIntOrFloatBitWidth());
-    auto intTensorTy = RankedTensorType::get(shape, elemIntTy);
+    auto dequantized = emitDequantizeBody(rewriter, op, converter, qtensor,
+                                          resultTensorTy, zp, scale, axis);
+    if (failed(dequantized))
+      return failure();
 
-    // Cast quantized input to intermediate integer type
-    // tosa.cast handles i8 -> i32 extension (as needed)
-    Value intValue = tosa::CastOp::create(rewriter, loc, intTensorTy, qtensor);
-
-    // Helper to align quantization axis for broadcasting
-    auto alignQuantParamRankAndCast = [&](Value quantParam,
-                                          Type targetElemTy) -> Value {
-      // Cast the 1-D tensor to the target element type.
-      auto castedTensor = tosa::CastOp::create(
-          rewriter, loc,
-          cast<RankedTensorType>(quantParam.getType()).clone(targetElemTy),
-          quantParam);
-      auto castedTensorTy = cast<RankedTensorType>(castedTensor.getType());
-
-      // Reshape the 1-D tensor to have the same rank as the input.
-      // This satisfies the TOSA precondition for broadcasting.
-      // e.g., per-channel quantization with axis=1
-      // and input data shape [N, C, H, W]
-      // the quantization param with shape [C] is reshaped to
-      // [1, C, 1, 1] to allow TOSA broadcasting
-      SmallVector<int64_t> reshapeShape(rank, 1);
-      reshapeShape[axis] =
-          castedTensorTy.getShape()[0]; // quantization params is 1D
-      auto reshapeTy = RankedTensorType::get(reshapeShape, targetElemTy);
-      return tosa::ReshapeOp::create(
-          rewriter, loc, reshapeTy, castedTensor,
-          tosa::getTosaConstShape(rewriter, loc, reshapeShape));
-    };
-
-    // Handle Zero Point
-    Value intZp;
-    int64_t zpConst;
-    if (matchPattern(zp, m_TorchConstantInt(&zpConst))) {
-      // Per-tensor case: zero_point is a scalar constant.
-      // Create 0d tensor and equalize rank
-      auto intZpType = RankedTensorType::get({}, elemIntTy);
-      auto intZpAttr = DenseElementsAttr::get(
-          intZpType, rewriter.getIntegerAttr(elemIntTy, zpConst));
-      intZp = tosa::ConstOp::create(rewriter, loc, intZpType, intZpAttr)
-                  .getResult();
-      if (mlir::tosa::EqualizeRanks(rewriter, loc, intValue, intZp).failed())
-        return rewriter.notifyMatchFailure(
-            op, "Failed to equalize ranks among operands for sub op");
-    } else {
-      // Per-channel case: zero_point is a tensor.
-      // Reshape to match rank and cast it to the intermediate integer type.
-      zp = converter->materializeTargetConversion(
-          rewriter, loc, converter->convertType(zp.getType()), zp);
-      intZp = alignQuantParamRankAndCast(zp, elemIntTy);
-    }
-
-    // Subtract: (value - zero_point)
-    Value subResult =
-        tosa::SubOp::create(rewriter, loc, intValue.getType(), intValue, intZp);
-
-    // Multiply: (value - zero_point) * scale
-    // Both operands is cast to result type
-    Value floatResult =
-        tosa::CastOp::create(rewriter, loc, resultTensorTy, subResult);
-
-    // Handle Scale
-    Value floatScale;
-    double scaleConst;
-    if (matchPattern(scale, m_TorchConstantFloat(&scaleConst))) {
-      // Per-tensor case: scale is a scalar constant.
-      // Create 0d tensor and equalize rank
-      auto scaleType = RankedTensorType::get({}, elemFpTy);
-      auto scaleAttr = DenseElementsAttr::get(
-          scaleType, rewriter.getFloatAttr(elemFpTy, scaleConst));
-      floatScale =
-          tosa::ConstOp::create(rewriter, op->getLoc(), scaleType, scaleAttr);
-      if (mlir::tosa::EqualizeRanks(rewriter, loc, floatResult, floatScale)
-              .failed())
-        return rewriter.notifyMatchFailure(
-            op, "Failed to equalize ranks among operands for mul op");
-    } else {
-      // Per-channel case: scale is a tensor.
-      // Reshape to match rank and cast it to the result float type.
-      scale = converter->materializeTargetConversion(
-          rewriter, loc, converter->convertType(scale.getType()), scale);
-      floatScale = alignQuantParamRankAndCast(scale, elemFpTy);
-    }
-
-    auto mulResult = tosa::createMulOpAndCast(
-        rewriter, op, resultTensorTy, floatResult, floatScale, /*shift=*/0);
-
-    rewriter.replaceOp(op, mulResult);
+    rewriter.replaceOp(op, *dequantized);
     return success();
   }
 };
 
-// Legalization for aten.quantize_per_tensor
-// Implements
-//    Q = clamp(round(X / scale) + zero_point)
-template <>
-LogicalResult ConvertAtenOp<AtenQuantizePerTensorOp>::matchAndRewriteImpl(
-    AtenQuantizePerTensorOp op, OpAdaptor adaptor,
-    ConversionPatternRewriter &rewriter) const {
-  Value input = adaptor.getSelf();
+// Shared arithmetic body for quantize patterns.
+// Implements: clamp(round(input / scale) + zero_point, minInt, maxInt) -> cast
+// - input: the float input tensor (already converted to MLIR type)
+// - scaleConst: the scale value (scalar constant)
+// - zpConst: the zero_point value (scalar constant)
+// - minInt: clamp lower bound (as integer)
+// - maxInt: clamp upper bound (as integer)
+// - resultTy: the output integer tensor type
+// Returns the Value of the final cast result, or failure() on failure.
+static FailureOr<Value> emitQuantizeBody(ConversionPatternRewriter &rewriter,
+                                         Operation *op, Value input,
+                                         double scaleConst, int64_t zpConst,
+                                         int64_t minInt, int64_t maxInt,
+                                         RankedTensorType resultTy) {
   auto loc = op->getLoc();
-
-  // Get scale and zero_point as constants.
-  double scaleConst;
-  if (!matchPattern(op.getScale(), m_TorchConstantFloat(&scaleConst)))
-    return rewriter.notifyMatchFailure(op, "scale must be a Scalar constant");
-
-  int64_t zpConst;
-  if (!matchPattern(op.getZeroPoint(), m_TorchConstantInt(&zpConst)))
-    return rewriter.notifyMatchFailure(op,
-                                       "zero point must be a Scalar constant");
-
-  // Get input and result types.
   auto inputTy = cast<RankedTensorType>(input.getType());
   auto inputElemTy = inputTy.getElementType();
-  auto resultTy = cast<RankedTensorType>(
-      getTypeConverter()->convertType(op->getResult(0).getType()));
-  auto resultElemTy = resultTy.getElementType();
 
   // Rescale the input: input * (1.0 / scale)
   auto scaleReciprocal = 1.0 / scaleConst;
@@ -11312,22 +13814,12 @@ LogicalResult ConvertAtenOp<AtenQuantizePerTensorOp>::matchAndRewriteImpl(
   Value withZp =
       tosa::AddOp::create(rewriter, loc, inputTy, *rounded, zpTensorFloat);
 
-  // Clamp the result to the valid range of the result/quantized type
-  std::optional<int64_t> minInt, maxInt;
-  IntegerAttr minIntAttr, maxIntAttr; // no initialization needed as we want to
-                                      // clamp to the numeric limits of the type
-  if (failed(tosa::getIntegerClampAttrs(rewriter, op, resultElemTy, minInt,
-                                        maxInt, minIntAttr, maxIntAttr))) {
-    return failure();
-  }
-
-  // Create float clamp attributes (clamp happens with integer range based on
-  // the result/quantized type but in the domain of the input type to preserve
-  // numeric)
-  auto minFloat = static_cast<float>(minIntAttr.getInt());
-  auto maxFloat = static_cast<float>(maxIntAttr.getInt());
-  auto minFloatAttr = rewriter.getFloatAttr(inputElemTy, minFloat);
-  auto maxFloatAttr = rewriter.getFloatAttr(inputElemTy, maxFloat);
+  // Clamp to the provided integer range, operating in the float domain
+  // to preserve numeric precision before the final cast.
+  auto minFloatAttr =
+      rewriter.getFloatAttr(inputElemTy, static_cast<float>(minInt));
+  auto maxFloatAttr =
+      rewriter.getFloatAttr(inputElemTy, static_cast<float>(maxInt));
 
   Value clamped = tosa::ClampOp::create(
       rewriter, loc, inputTy, withZp, minFloatAttr, maxFloatAttr,
@@ -11336,11 +13828,151 @@ LogicalResult ConvertAtenOp<AtenQuantizePerTensorOp>::matchAndRewriteImpl(
                                         tosa::NanPropagationMode::PROPAGATE));
 
   // Cast to the destination integer type
-  Value castToInt = tosa::CastOp::create(rewriter, loc, resultTy, clamped);
+  return tosa::CastOp::create(rewriter, loc, resultTy, clamped).getResult();
+}
 
-  rewriter.replaceOp(op, castToInt);
+// Legalization for aten.quantize_per_tensor
+// Implements
+//    Q = clamp(round(X / scale) + zero_point)
+template <>
+LogicalResult ConvertAtenOp<AtenQuantizePerTensorOp>::matchAndRewriteImpl(
+    AtenQuantizePerTensorOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  Value input = adaptor.getSelf();
+
+  // Get scale and zero_point as constants.
+  double scaleConst;
+  if (!matchPattern(op.getScale(), m_TorchConstantFloat(&scaleConst)))
+    return rewriter.notifyMatchFailure(op, "scale must be a Scalar constant");
+
+  int64_t zpConst;
+  if (!matchPattern(op.getZeroPoint(), m_TorchConstantInt(&zpConst)))
+    return rewriter.notifyMatchFailure(op,
+                                       "zero point must be a Scalar constant");
+
+  // Get result type.
+  auto resultTy = cast<RankedTensorType>(
+      getTypeConverter()->convertType(op->getResult(0).getType()));
+  auto resultElemTy = resultTy.getElementType();
+
+  // Derive clamp range from the result element type.
+  std::optional<int64_t> minInt, maxInt;
+  IntegerAttr minIntAttr, maxIntAttr; // no initialization needed as we want to
+                                      // clamp to the numeric limits of the type
+  if (failed(tosa::getIntegerClampAttrs(rewriter, op, resultElemTy, minInt,
+                                        maxInt, minIntAttr, maxIntAttr))) {
+    return failure();
+  }
+
+  auto quantized =
+      emitQuantizeBody(rewriter, op, input, scaleConst, zpConst,
+                       minIntAttr.getInt(), maxIntAttr.getInt(), resultTy);
+  if (failed(quantized))
+    return failure();
+
+  rewriter.replaceOp(op, *quantized);
   return success();
 }
+
+// Legalization for quantized_decomposed.dequantize_per_tensor (PT2E first-class
+// op). Semantics: (input - zero_point) * scale, output cast to out_dtype.
+// Requires constant scale and zero_point (quant_min / quant_max are unused).
+class ConvertQuantizedDecomposedDequantizePerTensorOp
+    : public OpConversionPattern<QuantizedDecomposedDequantizePerTensorOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedDequantizePerTensorOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto converter = this->getTypeConverter();
+
+    // Dequantize math is (input - zero_point) * scale; quant_min / quant_max
+    // are unused, so they need not be constant, and a zero scale is harmless.
+    Torch::PerTensorQParams qparams;
+    if (failed(Torch::getConstantPerTensorQParams(
+            rewriter, op, op.getScale(), op.getZeroPoint(), op.getQuantMin(),
+            op.getQuantMax(), /*requireNonZeroScale=*/false,
+            /*requireClampRange=*/false, qparams)))
+      return failure();
+
+    // Get the converted input (integer tensor).
+    Value qtensor = adaptor.getInput();
+    auto qtensorTy = dyn_cast<RankedTensorType>(qtensor.getType());
+    if (!qtensorTy)
+      return rewriter.notifyMatchFailure(op, "input must be a ranked tensor");
+
+    if (qtensorTy.getNumDynamicDims() > 1)
+      return rewriter.notifyMatchFailure(op,
+                                         "multiple dynamic dims not supported");
+
+    // Get result type (converted).
+    auto resultTensorTy = dyn_cast<RankedTensorType>(
+        converter->convertType(op->getResult(0).getType()));
+    if (!resultTensorTy)
+      return rewriter.notifyMatchFailure(op, "result must be a ranked tensor");
+
+    // Pass zero_point / scale as the original !torch.int / !torch.float
+    // operands (op.getZeroPoint() / op.getScale()) rather than the adaptor's
+    // converted values, so emitDequantizeBody can constant-fold them via
+    // matchPattern(m_TorchConstantInt/Float).
+    auto dequantized =
+        emitDequantizeBody(rewriter, op, converter, qtensor, resultTensorTy,
+                           op.getZeroPoint(), op.getScale(), /*axis=*/0);
+    if (failed(dequantized))
+      return failure();
+
+    rewriter.replaceOp(op, *dequantized);
+    return success();
+  }
+};
+
+// Legalization for quantized_decomposed.quantize_per_tensor (PT2E first-class
+// op). Semantics: clamp(round(input / scale) + zero_point, quant_min,
+// quant_max), cast to dtype. Only constant qparams supported.
+class ConvertQuantizedDecomposedQuantizePerTensorOp
+    : public OpConversionPattern<QuantizedDecomposedQuantizePerTensorOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(QuantizedDecomposedQuantizePerTensorOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // Require constant scale, zero_point, quant_min, quant_max. Quantize
+    // divides by scale, so a zero scale must be rejected.
+    Torch::PerTensorQParams qparams;
+    if (failed(Torch::getConstantPerTensorQParams(
+            rewriter, op, op.getScale(), op.getZeroPoint(), op.getQuantMin(),
+            op.getQuantMax(), /*requireNonZeroScale=*/true,
+            /*requireClampRange=*/true, qparams)))
+      return failure();
+    double scaleVal = qparams.scale;
+    int64_t zpVal = qparams.zeroPoint;
+    int64_t quantMinVal = qparams.quantMin;
+    int64_t quantMaxVal = qparams.quantMax;
+
+    // Get converted input tensor.
+    Value input = adaptor.getInput();
+    if (!isa<RankedTensorType>(input.getType()))
+      return rewriter.notifyMatchFailure(op, "input must be a ranked tensor");
+
+    // Get converted result type.
+    auto resultTy = dyn_cast<RankedTensorType>(
+        getTypeConverter()->convertType(op->getResult(0).getType()));
+    if (!resultTy)
+      return rewriter.notifyMatchFailure(op, "result must be a ranked tensor");
+
+    // Emit the quantize arithmetic using the op-provided clamp range.
+    auto quantized = emitQuantizeBody(rewriter, op, input, scaleVal, zpVal,
+                                      quantMinVal, quantMaxVal, resultTy);
+    if (failed(quantized))
+      return failure();
+
+    rewriter.replaceOp(op, *quantized);
+    return success();
+  }
+};
 
 } // namespace
 
@@ -11411,11 +14043,18 @@ public:
       target.addIllegalOp(OperationName(op, context));
     }
 
+    wrapPatternsWithForwarding(patterns);
+
     auto frozenPatterns = FrozenRewritePatternSet(
         std::move(patterns), this->disabledPatterns, this->enabledPatterns);
 
+    // Install a listener for attribute forwarding during conversion
+    auto listener = torch::Torch::createConversionForwardingListener();
+    ConversionConfig config;
+    config.listener = listener.get();
+
     if (failed(applyPartialConversion(getOperation(), target,
-                                      std::move(frozenPatterns))))
+                                      std::move(frozenPatterns), config)))
       return signalPassFailure();
   }
 };
@@ -11569,6 +14208,10 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
                                     mlir::tosa::convertLinalgVectorNormOp)
 #undef INSERT_NDIMS_REDUCTION_OP_PATTERN
 
+  illegalOps.insert(AtenAnyDimsOp::getOperationName());
+  patterns.addWithLabel<ConvertAtenAnyDimsOp>(AtenAnyDimsOp::getOperationName(),
+                                              typeConverter, context);
+
 #define INSERT_ONEDIM_REDUCTION_OP_PATTERN(AtenOp, ConversionFunc)             \
   illegalOps.insert(AtenOp::getOperationName());                               \
   patterns.addWithLabel<ConvertAtenOneDimReductionOp<AtenOp, ConversionFunc>>( \
@@ -11626,6 +14269,10 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_MM_ATENOP_PATTERN(AtenBmmOp);
 #undef INSERT_MM_ATENOP_PATTERN
 
+  illegalOps.insert(AtenAddmmOp::getOperationName());
+  patterns.addWithLabel<ConvertAtenAddmmOp>(AtenAddmmOp::getOperationName(),
+                                            typeConverter, context);
+
 #define INSERT_LINEAR_ATENOP_PATTERN(AtenOp)                                   \
   illegalOps.insert(AtenOp::getOperationName());                               \
   patterns.addWithLabel<ConvertAtenLinearOp<AtenOp>>(                          \
@@ -11649,9 +14296,21 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   patterns.addWithLabel<ConvertAtenMaxPool2dOp>(
       AtenMaxPool2dOp::getOperationName(), typeConverter, context);
 
+  illegalOps.insert(AtenMaxPool2dWithIndicesOp::getOperationName());
+  patterns.addWithLabel<ConvertAtenMaxPool2dWithIndicesOp>(
+      AtenMaxPool2dWithIndicesOp::getOperationName(), typeConverter, context);
+
   illegalOps.insert(AtenMaxPool1dOp::getOperationName());
   patterns.addWithLabel<ConvertAtenMaxPool1dOp>(
       AtenMaxPool1dOp::getOperationName(), typeConverter, context);
+
+  illegalOps.insert(AtenMaxPool3dOp::getOperationName());
+  patterns.addWithLabel<ConvertAtenMaxPool3dOp>(
+      AtenMaxPool3dOp::getOperationName(), typeConverter, context);
+
+  illegalOps.insert(AtenAvgPool3dOp::getOperationName());
+  patterns.addWithLabel<ConvertAtenAvgPool3dOp>(
+      AtenAvgPool3dOp::getOperationName(), typeConverter, context);
 
   illegalOps.insert(AtenAvgPool2dOp::getOperationName());
   patterns.addWithLabel<ConvertAtenAvgPool2dOp>(
@@ -11729,6 +14388,7 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_ATENOP_PATTERN(AtenReluOp);
   INSERT_ATENOP_PATTERN(AtenLeakyReluOp);
   INSERT_ATENOP_PATTERN(AtenArgmaxOp);
+  INSERT_ATENOP_PATTERN(AtenSortOp);
   INSERT_ATENOP_PATTERN(AtenRsubScalarOp);
   INSERT_ATENOP_PATTERN(AtenConvolutionOp);
   INSERT_ATENOP_PATTERN(ValueTensorLiteralOp);
@@ -11766,11 +14426,13 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_ATENOP_PATTERN(AtenIscloseOp);
   INSERT_ATENOP_PATTERN(Aten__InterpolateSizeListScaleListOp);
   INSERT_ATENOP_PATTERN(AtenTrilOp);
+  INSERT_ATENOP_PATTERN(AtenTriuOp);
   INSERT_ATENOP_PATTERN(AtenDiagonalOp);
   INSERT_ATENOP_PATTERN(AtenIndexSelectOp);
   INSERT_ATENOP_PATTERN(AtenFlipOp);
   INSERT_ATENOP_PATTERN(AtenRoundOp);
   INSERT_ATENOP_PATTERN(AtenScatterSrcOp);
+  INSERT_ATENOP_PATTERN(AtenScatterAddOp);
   INSERT_ATENOP_PATTERN(AtenSliceScatterOp);
   INSERT_ATENOP_PATTERN(AtenDiagEmbedOp);
   INSERT_ATENOP_PATTERN(AtenUniformOp);
@@ -11780,6 +14442,7 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_ATENOP_PATTERN(AtenReflectionPad1dOp);
   INSERT_ATENOP_PATTERN(AtenReflectionPad2dOp);
   INSERT_ATENOP_PATTERN(AtenReflectionPad3dOp);
+  INSERT_ATENOP_PATTERN(AtenReplicationPad1dOp);
   INSERT_ATENOP_PATTERN(AtenReplicationPad2dOp);
   INSERT_ATENOP_PATTERN(PrimsSplitDimOp);
   INSERT_ATENOP_PATTERN(AtenOuterOp);
@@ -11817,6 +14480,17 @@ std::set<StringRef> populateTorchToTosaConversionPatternsAndIllegalOps(
   INSERT_DEQUANTIZE_ATENOP_PATTERN(AtenDequantizeTensorOp);
   INSERT_DEQUANTIZE_ATENOP_PATTERN(AtenDequantizeSelfOp);
 #undef INSERT_DEQUANTIZE_ATENOP_PATTERN
+
+  illegalOps.insert(
+      QuantizedDecomposedDequantizePerTensorOp::getOperationName());
+  patterns.addWithLabel<ConvertQuantizedDecomposedDequantizePerTensorOp>(
+      QuantizedDecomposedDequantizePerTensorOp::getOperationName(),
+      typeConverter, context);
+
+  illegalOps.insert(QuantizedDecomposedQuantizePerTensorOp::getOperationName());
+  patterns.addWithLabel<ConvertQuantizedDecomposedQuantizePerTensorOp>(
+      QuantizedDecomposedQuantizePerTensorOp::getOperationName(), typeConverter,
+      context);
 
   return illegalOps;
 }

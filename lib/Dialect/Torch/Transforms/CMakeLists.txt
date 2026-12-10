@@ -31,11 +31,14 @@ add_mlir_library(TorchMLIRTorchPasses
   TorchMLIRTorchPassIncGen
 
   LINK_LIBS PUBLIC
+  MLIRDialect
   MLIRIR
+  MLIRParser
   MLIRPass
   MLIRTransforms
+  TorchMLIRConversionUtils
   TorchMLIRTorchDialect
-  TorchMLIRTorchUtils
+  TorchMLIRTorchOnnxToTorch
 )
 
 torch_mlir_target_includes(TorchMLIRTorchPasses)

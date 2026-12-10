@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
 package(
     default_visibility = [
@@ -84,7 +85,6 @@ gentbl_cc_library(
 cc_library(
     name = "TorchMLIRTorchDialectUtils",
     srcs = [
-        "lib/Dialect/Torch/Utils/SparsityUtils.cpp",
         "lib/Dialect/Torch/Utils/TorchUpstream.cpp",
         "lib/Dialect/Torch/Utils/Utils.cpp",
     ],
@@ -92,7 +92,6 @@ cc_library(
         "include/torch-mlir/Dialect/Torch/IR/TorchOps.h",
         "include/torch-mlir/Dialect/Torch/IR/TorchTraits.h",
         "include/torch-mlir/Dialect/Torch/IR/TorchTypes.h",
-        "include/torch-mlir/Dialect/Torch/Utils/SparsityUtils.h",
         "include/torch-mlir/Dialect/Torch/Utils/TorchUpstream.h",
         "include/torch-mlir/Dialect/Torch/Utils/Utils.h",
     ],
@@ -112,6 +111,7 @@ cc_library(
 cc_library(
     name = "TorchMLIRTorchDialect",
     srcs = [
+        "lib/Dialect/Torch/IR/QuantizedDecomposedOps.cpp",
         "lib/Dialect/Torch/IR/TorchDialect.cpp",
         "lib/Dialect/Torch/IR/TorchOps.cpp",
         "lib/Dialect/Torch/IR/TorchOpsODSGenerated.cpp",
@@ -180,6 +180,7 @@ cc_library(
         ":TorchMLIRTorchDialect",
         ":TorchMLIRTorchOnnxToTorch",
         ":TorchMLIRTorchPassesIncGen",
+        "@llvm-project//mlir:Dialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Parser",
@@ -403,6 +404,7 @@ cc_library(
     strip_include_prefix = "include",
     deps = [
         ":TorchMLIRConversionPassHeaders",
+        ":TorchMLIRConversionUtils",
         ":TorchMLIRTorchBackendTypeConversion",
         ":TorchMLIRTorchConversionDialect",
         "@llvm-project//mlir:ArithDialect",
@@ -525,6 +527,7 @@ cc_library(
         ":TorchMLIRConversionTorchOnnxToTorchPassIncGen",
         ":TorchMLIRConversionUtils",
         ":TorchMLIRTorchDialect",
+        "@llvm-project//mlir:Dialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
     ],
@@ -544,8 +547,10 @@ cc_library(
     ],
     strip_include_prefix = "include",
     deps = [
+        ":TorchMLIRTorchConversionPasses",
         ":TorchMLIRTorchConversionToMLProgram",
         ":TorchMLIRTorchOnnxToTorch",
+        ":TorchMLIRTorchPasses",
         ":TorchMLIRTorchToArith",
         ":TorchMLIRTorchToLinalg",
         ":TorchMLIRTorchToSCF",
@@ -553,6 +558,7 @@ cc_library(
         ":TorchMLIRTorchToTMTensor",
         ":TorchMLIRTorchToTensor",
         ":TorchMLIRTorchToTosa",
+        "@llvm-project//mlir:ConversionPasses",
     ],
 )
 
