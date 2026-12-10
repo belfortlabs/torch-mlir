@@ -10,11 +10,11 @@ import argparse
 import datetime
 import os
 import pathlib
-import re
 import sys
 import tomllib
 
 import requests
+from packaging.version import InvalidVersion, Version
 
 # Branch that development (.devN) releases are cut from.
 DEV_BRANCH_REF = "refs/heads/main"
@@ -47,18 +47,24 @@ def get_pypi_versions(package_name):
 
 
 def get_next_dev_version(package_name):
-    """Calculate the next .devN version for today's date."""
-    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y.%m.%d")
-    versions = get_pypi_versions(package_name)
+    """Calculate the next .devN version for today's date.
 
-    # Find versions matching today's date and the .dev suffix
-    pattern = re.compile(rf"^{re.escape(today)}\.dev(\d+)$")
+    PyPI lists the PEP 440 normalized form of each version, which has no zero
+    padding (``2026.6.24.dev0`` for ``2026.06.24.dev0``). Compare the parsed
+    versions, so that the form of the date does not matter.
+    """
+    now = datetime.datetime.now(datetime.timezone.utc)
+    today = now.strftime("%Y.%m.%d")
+    today_release = (now.year, now.month, now.day)
     max_dev = -1
 
-    for v in versions:
-        match = pattern.match(v)
-        if match:
-            max_dev = max(max_dev, int(match.group(1)))
+    for v in get_pypi_versions(package_name):
+        try:
+            parsed = Version(v)
+        except InvalidVersion:
+            continue
+        if parsed.release == today_release and parsed.dev is not None:
+            max_dev = max(max_dev, parsed.dev)
 
     next_dev = max_dev + 1
     return f"{today}.dev{next_dev}"
