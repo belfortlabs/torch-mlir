@@ -71,3 +71,29 @@ def test_annotation_survives_decomposition_linalg():
         output_type=OutputType.LINALG_ON_TENSORS,
     )
     print(m)
+
+
+class MaxPoolWithOutputAnnotation(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pool = nn.MaxPool2d(2)
+
+    def forward(self, x):
+        y = self.pool(x)
+        y = AnnotateAndPassThrough(y, {"my.range_lo": -1.0, "my.range_hi": 1.0})
+        return torch.relu(y)
+
+
+# CHECK-LABEL: test_annotation_survives_max_pool_linalg
+# torch.export produces max_pool2d_with_indices; the canonicalizer drops the
+# unused indices and the annotation on the pooled result stays on the pooling.
+# CHECK:       linalg.pooling_nchw_max {{.*}}mlir.user = [{my.range_hi = 1.000000e+00 : f64, my.range_lo = -1.000000e+00 : f64}]
+# CHECK-NOT:   mlir.user
+@run
+def test_annotation_survives_max_pool_linalg():
+    m = fx.export_and_import(
+        MaxPoolWithOutputAnnotation(),
+        torch.randn(1, 3, 4, 4),
+        output_type=OutputType.LINALG_ON_TENSORS,
+    )
+    print(m)

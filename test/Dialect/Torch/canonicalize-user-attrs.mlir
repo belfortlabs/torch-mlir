@@ -28,3 +28,41 @@ func.func @test_aten_to_other_same_dtype_folds_user_attrs_to_block_arg(%arg0: !t
   %0 = torch.aten.to.other %arg0, %arg1, %false, %false, %none {mlir.user = [{my.tag = "folded_to_arg"}]} : !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],f32>, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[2,3],f32>
   return %0 : !torch.vtensor<[2,3],f32>
 }
+
+// -----
+
+// `torch.aten.max_pool2d_with_indices` whose indices are unused is rewritten
+// to `torch.aten.max_pool2d` by the canonicalizer. The annotation on the
+// pooled result moves to the new op.
+// CHECK-LABEL:   func.func @test_max_pool2d_with_indices_user_attrs_survive_canonicalizer(
+// CHECK:           %[[RESULT:.*]] = torch.aten.max_pool2d {{.*}} {mlir.user = [{my.tag = "pooled"}]}
+// CHECK:           return %[[RESULT]]
+func.func @test_max_pool2d_with_indices_user_attrs_survive_canonicalizer(%arg0: !torch.vtensor<[1,3,4,4],f32>) -> !torch.vtensor<[1,3,2,2],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %false = torch.constant.bool false
+  %kernel = torch.prim.ListConstruct %int2, %int2 : (!torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0 : (!torch.int, !torch.int) -> !torch.list<int>
+  %dilation = torch.prim.ListConstruct %int1, %int1 : (!torch.int, !torch.int) -> !torch.list<int>
+  %values, %indices = torch.aten.max_pool2d_with_indices %arg0, %kernel, %kernel, %padding, %dilation, %false {mlir.user = [{my.tag = "pooled"}, {}]} : !torch.vtensor<[1,3,4,4],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,3,2,2],f32>, !torch.vtensor<[1,3,2,2],si64>
+  return %values : !torch.vtensor<[1,3,2,2],f32>
+}
+
+// -----
+
+// The same for `torch.aten.max_pool3d_with_indices`.
+// CHECK-LABEL:   func.func @test_max_pool3d_with_indices_user_attrs_survive_canonicalizer(
+// CHECK:           %[[RESULT:.*]] = torch.aten.max_pool3d {{.*}} {mlir.user = [{my.tag = "pooled"}]}
+// CHECK:           return %[[RESULT]]
+func.func @test_max_pool3d_with_indices_user_attrs_survive_canonicalizer(%arg0: !torch.vtensor<[1,3,4,4,4],f32>) -> !torch.vtensor<[1,3,2,2,2],f32> {
+  %int0 = torch.constant.int 0
+  %int1 = torch.constant.int 1
+  %int2 = torch.constant.int 2
+  %false = torch.constant.bool false
+  %kernel = torch.prim.ListConstruct %int2, %int2, %int2 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %padding = torch.prim.ListConstruct %int0, %int0, %int0 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %dilation = torch.prim.ListConstruct %int1, %int1, %int1 : (!torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  %values, %indices = torch.aten.max_pool3d_with_indices %arg0, %kernel, %kernel, %padding, %dilation, %false {mlir.user = [{my.tag = "pooled"}, {}]} : !torch.vtensor<[1,3,4,4,4],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool -> !torch.vtensor<[1,3,2,2,2],f32>, !torch.vtensor<[1,3,2,2,2],si64>
+  return %values : !torch.vtensor<[1,3,2,2,2],f32>
+}

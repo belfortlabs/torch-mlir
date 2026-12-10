@@ -6109,8 +6109,9 @@ struct SimplifyMaxPoolWithIndices : public mlir::OpRewritePattern<OpTy> {
         op.getKernelSize(), op.getStride(), op.getPadding(), op.getDilation(),
         op.getCeilMode());
 
-    op.getResult0().replaceAllUsesWith(result);
-    rewriter.eraseOp(op);
+    // Replace through the rewriter, so that listeners see what stands in for
+    // the pooled result. The indices have no uses and need no replacement.
+    rewriter.replaceOp(op, {result, Value()});
     return success();
   }
 };
