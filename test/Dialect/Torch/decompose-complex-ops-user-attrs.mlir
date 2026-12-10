@@ -158,3 +158,75 @@ func.func @test_identity_pad_to_block_arg(%arg0: !torch.vtensor<[1,4],f32>) -> !
   %0 = torch.aten.pad %arg0, %pad, %mode, %none {mlir.user = [{my.tag = "from_pad"}]} : !torch.vtensor<[1,4],f32>, !torch.list<int>, !torch.str, !torch.none -> !torch.vtensor<[1,4],f32>
   return %0 : !torch.vtensor<[1,4],f32>
 }
+
+// -----
+
+// `aten.linalg_slogdet` decomposes to `aten.sgn` and `aten.log` of the
+// determinant. The annotation on each result moves to the op that computes
+// it (`aten.sgn` itself decomposes to `aten.where.self`).
+// CHECK-LABEL:   func.func @test_linalg_slogdet_user_attrs(
+// CHECK:           %[[SIGN:.*]] = torch.aten.where.self {{.*}} {mlir.user = [{my.tag = "sign"}]}
+// CHECK:           %[[LOG:.*]] = torch.aten.log {{.*}} {mlir.user = [{my.tag = "logabsdet"}]}
+// CHECK:           return %[[SIGN]], %[[LOG]]
+func.func @test_linalg_slogdet_user_attrs(%arg0: !torch.vtensor<[3,3],f32>) -> (!torch.vtensor<[],f32>, !torch.vtensor<[],f32>) {
+  %sign, %logabsdet = torch.aten.linalg_slogdet %arg0 {mlir.user = [{my.tag = "sign"}, {my.tag = "logabsdet"}]} : !torch.vtensor<[3,3],f32> -> !torch.vtensor<[],f32>, !torch.vtensor<[],f32>
+  return %sign, %logabsdet : !torch.vtensor<[],f32>, !torch.vtensor<[],f32>
+}
+
+// -----
+
+// `aten._linalg_det` with unused LU and pivots results decomposes to
+// `aten.linalg_det`, which gets the annotation on the determinant.
+// CHECK-LABEL:   func.func @test_linalg_det_user_attrs(
+// CHECK:           %[[DET:.*]] = torch.aten.linalg_det %arg0 {mlir.user = [{my.tag = "det"}]}
+// CHECK:           return %[[DET]]
+func.func @test_linalg_det_user_attrs(%arg0: !torch.vtensor<[3,3],f32>) -> !torch.vtensor<[],f32> {
+  %det, %lu, %pivots = torch.aten._linalg_det %arg0 {mlir.user = [{my.tag = "det"}, {}, {}]} : !torch.vtensor<[3,3],f32> -> !torch.vtensor<[],f32>, !torch.vtensor<[3,3],f32>, !torch.vtensor<[3],si32>
+  return %det : !torch.vtensor<[],f32>
+}
+
+// -----
+
+// `aten.fake_quantize_per_channel_affine_cachemask` with an unused mask
+// decomposes to `aten.fake_quantize_per_channel_affine`, which gets the
+// annotation on the output.
+// CHECK-LABEL:   func.func @test_fake_quantize_per_channel_affine_cachemask_user_attrs(
+// CHECK:           %[[FQ:.*]] = torch.aten.fake_quantize_per_channel_affine {{.*}} {mlir.user = [{my.tag = "fq"}]}
+// CHECK:           return %[[FQ]]
+func.func @test_fake_quantize_per_channel_affine_cachemask_user_attrs(%arg0: !torch.vtensor<[2,3],f32>, %arg1: !torch.vtensor<[3],f32>, %arg2: !torch.vtensor<[3],si32>) -> !torch.vtensor<[2,3],f32> {
+  %int1 = torch.constant.int 1
+  %int127 = torch.constant.int 127
+  %int-128 = torch.constant.int -128
+  %0:2 = torch.aten.fake_quantize_per_channel_affine_cachemask %arg0, %arg1, %arg2, %int1, %int-128, %int127 {mlir.user = [{my.tag = "fq"}, {}]} : !torch.vtensor<[2,3],f32>, !torch.vtensor<[3],f32>, !torch.vtensor<[3],si32>, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],i1>
+  return %0#0 : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// The same for `aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams`.
+// CHECK-LABEL:   func.func @test_fake_quantize_per_tensor_affine_cachemask_tensor_qparams_user_attrs(
+// CHECK:           %[[FQ:.*]] = torch.aten.fake_quantize_per_tensor_affine.tensor_qparams {{.*}} {mlir.user = [{my.tag = "fq"}]}
+// CHECK:           return %[[FQ]]
+func.func @test_fake_quantize_per_tensor_affine_cachemask_tensor_qparams_user_attrs(%arg0: !torch.vtensor<[2,3],f32>, %arg1: !torch.vtensor<[1],f32>, %arg2: !torch.vtensor<[1],si32>, %arg3: !torch.vtensor<[1],si64>) -> !torch.vtensor<[2,3],f32> {
+  %int127 = torch.constant.int 127
+  %int-128 = torch.constant.int -128
+  %0:2 = torch.aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams %arg0, %arg1, %arg2, %arg3, %int-128, %int127 {mlir.user = [{my.tag = "fq"}, {}]} : !torch.vtensor<[2,3],f32>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],si32>, !torch.vtensor<[1],si64>, !torch.int, !torch.int -> !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],i1>
+  return %0#0 : !torch.vtensor<[2,3],f32>
+}
+
+// -----
+
+// `aten.fake_quantize_per_tensor_affine_cachemask` with an unused mask
+// decomposes to `aten.fake_quantize_per_tensor_affine`, and then further. The
+// annotation on the output moves to the op that computes the final result.
+// CHECK-LABEL:   func.func @test_fake_quantize_per_tensor_affine_cachemask_user_attrs(
+// CHECK:           %[[FQ:.*]] = torch.{{.*}} {mlir.user = [{my.tag = "fq"}]}
+// CHECK:           return %[[FQ]]
+func.func @test_fake_quantize_per_tensor_affine_cachemask_user_attrs(%arg0: !torch.vtensor<[2,3],f32>) -> !torch.vtensor<[2,3],f32> {
+  %float1 = torch.constant.float 1.000000e-01
+  %int0 = torch.constant.int 0
+  %int127 = torch.constant.int 127
+  %int-128 = torch.constant.int -128
+  %0:2 = torch.aten.fake_quantize_per_tensor_affine_cachemask %arg0, %float1, %int0, %int-128, %int127 {mlir.user = [{my.tag = "fq"}, {}]} : !torch.vtensor<[2,3],f32>, !torch.float, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[2,3],f32>, !torch.vtensor<[2,3],i1>
+  return %0#0 : !torch.vtensor<[2,3],f32>
+}

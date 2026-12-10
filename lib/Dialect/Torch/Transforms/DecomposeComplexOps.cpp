@@ -3896,9 +3896,9 @@ public:
         AtenAbsOp::create(rewriter, loc, determinant.getType(), determinant);
     Value ln_abs_det =
         AtenLogOp::create(rewriter, loc, abs_det.getType(), abs_det);
-    rewriter.replaceAllUsesWith(results[0], sign);
-    rewriter.replaceAllUsesWith(results[1], ln_abs_det);
-    rewriter.eraseOp(op);
+    // Replace through the rewriter, so that listeners see what stands in for
+    // each result.
+    rewriter.replaceOp(op, {sign, ln_abs_det});
     return success();
   }
 };
@@ -3919,8 +3919,9 @@ public:
     Value input = op.getA();
     Value determinant = Torch::AtenLinalgDetOp::create(
         rewriter, loc, results[0].getType(), input);
-    rewriter.replaceAllUsesWith(results[0], determinant);
-    rewriter.eraseOp(op);
+    // Replace through the rewriter, so that listeners see what stands in for
+    // the determinant. The LU and pivots results have no uses.
+    rewriter.replaceOp(op, {determinant, Value(), Value()});
     return success();
   }
 };
@@ -13380,8 +13381,9 @@ public:
         rewriter, op.getLoc(), op->getResult(0).getType(), op.getSelf(),
         op.getScale(), op.getZeroPoint(), op.getQuantMin(), op.getQuantMax());
 
-    rewriter.replaceAllUsesWith(op->getResult(0), newOp);
-    rewriter.eraseOp(op);
+    // Replace through the rewriter, so that listeners see what stands in for
+    // the first result. The mask result has no uses.
+    rewriter.replaceOp(op, {newOp.getResult(), Value()});
     return success();
   }
 };
@@ -13408,8 +13410,9 @@ public:
         rewriter, op.getLoc(), op->getResult(0).getType(), op.getSelf(),
         op.getScale(), op.getZeroPoint(), op.getQuantMin(), op.getQuantMax());
 
-    rewriter.replaceAllUsesWith(op->getResult(0), newOp);
-    rewriter.eraseOp(op);
+    // Replace through the rewriter, so that listeners see what stands in for
+    // the first result. The mask result has no uses.
+    rewriter.replaceOp(op, {newOp.getResult(), Value()});
     return success();
   }
 };
@@ -13523,8 +13526,9 @@ public:
         op.getScale(), op.getZeroPoint(), op.getAxis(), op.getQuantMin(),
         op.getQuantMax());
 
-    rewriter.replaceAllUsesWith(op->getResult(0), newOp);
-    rewriter.eraseOp(op);
+    // Replace through the rewriter, so that listeners see what stands in for
+    // the first result. The mask result has no uses.
+    rewriter.replaceOp(op, {newOp.getResult(), Value()});
     return success();
   }
 };

@@ -744,22 +744,35 @@ void PrimIfOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
     auto trueTerminator = op.getThenRegion().front().getTerminator();
     auto falseTerminator = op.getElseRegion().front().getTerminator();
     bool madeChange = false;
-    SmallVector<int> resultsToErase;
-    for (auto t : llvm::zip(trueTerminator->getOperands(),
-                            falseTerminator->getOperands(), op->getResults())) {
-      auto trueVal = std::get<0>(t);
-      auto falseVal = std::get<1>(t);
-      auto resultToBeReplaced = std::get<2>(t);
-      if (trueVal == falseVal) {
-        madeChange |= !resultToBeReplaced.use_empty();
-        resultToBeReplaced.replaceAllUsesWith(trueVal);
+    SmallVector<Value> replacements;
+    for (auto [trueVal, falseVal, result] :
+         llvm::zip(trueTerminator->getOperands(),
+                   falseTerminator->getOperands(), op->getResults())) {
+      if (trueVal == falseVal && !result.use_empty()) {
+        madeChange = true;
+        replacements.push_back(trueVal);
+      } else {
+        replacements.push_back(nullptr);
       }
     }
-    // We leave it up to a separate pattern (not yet implemented) to erase the
-    // results that are now dead. That transformation is independently useful,
-    // and also pretty tricky to implement because it changes the number of
-    // results.
-    return success(madeChange);
+    if (!madeChange)
+      return failure();
+    // Replace the op through the rewriter, so that listeners see what stands
+    // in for each result. A replaced result cannot be erased in place, so move
+    // the regions to a new op with the same results, and let the pattern that
+    // erases dead results remove the results that have no uses.
+    auto newIf = PrimIfOp::create(rewriter, op->getLoc(), op->getResultTypes(),
+                                  op.getCondition());
+    rewriter.inlineRegionBefore(op.getThenRegion(), newIf.getThenRegion(),
+                                newIf.getThenRegion().end());
+    rewriter.inlineRegionBefore(op.getElseRegion(), newIf.getElseRegion(),
+                                newIf.getElseRegion().end());
+    for (unsigned i = 0, e = op->getNumResults(); i < e; ++i) {
+      if (!replacements[i])
+        replacements[i] = newIf->getResult(i);
+    }
+    rewriter.replaceOp(op, replacements);
+    return success();
   });
   // Erase any dead results.
   patterns.add(+[](PrimIfOp op, PatternRewriter &rewriter) {
@@ -4297,9 +4310,10 @@ void AtenFloordivIntOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
             prevMulIntOp->hasOneUse() == 1) {
           int64_t secondConstant = prevLConstant ? prevLhs : prevRhs;
           if (secondConstant == firstConstant) {
-            rewriter.replaceAllUsesWith(
-                op.getResult(), prevMulIntOp.getOperand(prevLConstant ? 1 : 0));
-            rewriter.eraseOp(op);
+            // Replace through the rewriter, so that listeners see what stands
+            // in for the result.
+            rewriter.replaceOp(op,
+                               prevMulIntOp.getOperand(prevLConstant ? 1 : 0));
             rewriter.eraseOp(prevMulIntOp);
             return success();
           }
