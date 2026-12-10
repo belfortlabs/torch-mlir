@@ -87,6 +87,9 @@ class MaxPoolWithOutputAnnotation(nn.Module):
 # CHECK-LABEL: test_annotation_survives_max_pool_linalg
 # torch.export produces max_pool2d_with_indices; the canonicalizer drops the
 # unused indices and the annotation on the pooled result stays on the pooling.
+# No other op, and no function argument, gets the annotation.
+# CHECK:       func.func @main
+# CHECK-NOT:   mlir.user
 # CHECK:       linalg.pooling_nchw_max {{.*}}mlir.user = [{my.range_hi = 1.000000e+00 : f64, my.range_lo = -1.000000e+00 : f64}]
 # CHECK-NOT:   mlir.user
 @run
