@@ -74,10 +74,6 @@ LINALG_CRASHING_SET = {
     "Conv_Transpose2dModule_basic",
     "ConvolutionModule2DTransposeStridedStatic_basic",
     "ConvolutionModule2DTransposeStrided_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
-    "GridSamplerBasic4_basic",
     # Crashes due to copy to a smaller destination buffer than the source buffer.
     "SliceCopyStartGreaterThanDimSize_Module_basic",
     # unimplemented: for conversion to byte or char type dstOriginalDtype has to be passed to convertScalarToDtype
@@ -523,6 +519,11 @@ FX_IMPORTER_XFAIL_SET = {
     "ElementwiseClampMinModule_bfloat16",
     "ElementwiseClampModule_bfloat16",
     "ElementwiseReluModule_bfloat16",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_CRASHING_SET = LINALG_CRASHING_SET | {
@@ -568,13 +569,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ScatterAddSortedFloat16Module_basic",
     "ScatterAddSortedModule_basic",
     "ScatterAddSortedSignedZeroModule_basic",
-    # torch.export decomposes a circular pad before import, and the
-    # resulting StableHLO fails bufferization.
-    "CircularPad1dModule_basic",
-    "CircularPad2dModule_basic",
-    "CircularPad3dModule_basic",
-    "CircularPadDynamicModule_basic",
-    "CircularPadNegativeModule_basic",
     "ArgsortTensor_basic",
     "ArgsortTensorInteger_basic",
     "AddFloatIntModule_basic",
@@ -587,17 +581,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "EmbeddingForwardFlagsModule_basic",
     "ElementwiseAtanTensorBFloat16SpecialValuesModule_basic",
     "ElementwiseClampIntToFloatModule_basic",
-    "ElementwiseRemainderScalarModule_Bool_NegativeDivisor_basic",
-    "ElementwiseRemainderScalarModule_Float_NegativeDividend_basic",
-    "ElementwiseRemainderScalarModule_Float_NegativeDivisor_basic",
-    "ElementwiseRemainderScalarModule_Int_Float_NegativeDividend_basic",
-    "ElementwiseRemainderScalarModule_Int_NegativeDividend_basic",
-    "ElementwiseRemainderScalarModule_Int_NegativeDivisor_basic",
-    "ElementwiseRemainderTensorModule_Float_NegativeDivisor_basic",
-    "ElementwiseRemainderTensorModule_Int_Float_NegativeDividend_basic",
-    "ElementwiseRemainderTensorModule_Int_Float_NegativeDivisor_basic",
-    "ElementwiseRemainderTensorModule_Int_NegativeDividend_basic",
-    "ElementwiseRemainderTensorModule_Int_NegativeDivisor_basic",
     "ElementwiseRshiftScalarSignedInt8Module_basic",
     "LinalgVectorNormRank0Module_basic",
     "MaxPool1dCeilModeTrueModule_basic",
@@ -619,16 +602,6 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "SignAndLogarithmOfDeterminantBatchedModule_F32",
     "SignAndLogarithmOfDeterminantDynamicModule_F32",
     "SignAndLogarithmOfDeterminantModule_F32",
-    "SliceCopyEndGreaterThanDimSize_Module_basic",
-    "SliceCopyNegative_Module_basic",
-    "SliceCopyNonZeroDim_Module_basic",
-    "SliceCopy_Module_basic",
-    "SliceScatterModule_basic",
-    "SliceScatterNegativeDimModule_basic",
-    "SliceScatterNegativeEndModule_basic",
-    "SliceScatterStaticModule_basic",
-    "SliceScatterStepVariationModule_basic",
-    "SliceScatterZeroDimModule_basic",
     "TimeOutModule_basic",
     "AdaptiveAvgPool3dDynamicNoBatch_basic",
     "AdaptiveAvgPool3dDynamic_basic",
@@ -655,6 +628,16 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "AtenComplexViewModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFftRfft2DLastDim_basic",
     "AtenFftRfft2DMiddleDim_basic",
     "AtenFloatScalarModule_basic",
@@ -715,6 +698,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "BroadcastDynamicDimModule_basic",
     "CeilFloatModule_basic",
     "ConstantBoolParameterModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ContainsIntList_False",
     "ContainsIntList_True",
     "Conv2dFP16NoBiasModule_basic",
@@ -767,6 +751,7 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "IndexPutBoolMask4DModule_basic",
     "IndexPutBoolMaskAccumulateModule_basic",
     "IndexPutBoolMaskDynamicModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutNegativeIndexModule_basic",
     "IndexPutHackedTwin1DFloatAccumulateModule_basic",
@@ -972,6 +957,11 @@ FX_IMPORTER_STABLEHLO_XFAIL_SET = {
     "ElementwiseReluModule_bfloat16",
     # Runtime error: failed to legalize operation 'torch.constant.int'
     "TorchPrimLoopWhileLikeHOPModule_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 FX_IMPORTER_STABLEHLO_CRASHING_SET = {
@@ -1273,8 +1263,13 @@ STABLEHLO_PASS_SET = {
     "RreluWithNoiseBackwardTrainStaticModule_basic",
     "ElementwiseRemainderTensorModule_Float_basic",
     "ElementwiseRemainderTensorModule_Float_NegativeDividend_basic",
+    "ElementwiseRemainderTensorModule_Float_NegativeDivisor_basic",
     "ElementwiseRemainderTensorModule_Int_Float_basic",
+    "ElementwiseRemainderTensorModule_Int_Float_NegativeDividend_basic",
+    "ElementwiseRemainderTensorModule_Int_Float_NegativeDivisor_basic",
     "ElementwiseRemainderTensorModule_Int_basic",
+    "ElementwiseRemainderTensorModule_Int_NegativeDividend_basic",
+    "ElementwiseRemainderTensorModule_Int_NegativeDivisor_basic",
     "ElementwiseRreluEvalStaticModule_basic",
     "ElementwiseRreluTrainStaticModule_basic",
     "ElementwiseRsqrtModule_basic",
@@ -2952,6 +2947,16 @@ ONNX_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFftRfft2DLastDim_basic",
     "AtenFftRfft2DMiddleDim_basic",
     "AtenStftCenter1D_basic",
@@ -3089,6 +3094,7 @@ ONNX_XFAIL_SET = {
     "HstackBasicFloatModule_basic",
     "HstackBasicIntFloatModule_basic",
     "HstackBasicIntModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutImpl1DFloatAccumulateModule_basic",
     "IndexPutImpl1DFloatNonAccumulateModule_basic",
@@ -3479,10 +3485,6 @@ ONNX_CRASHING_SET -= {
     "Conv_Transpose1dModule_basic",
     "Conv_Transpose1dStaticModule_basic",
     "Conv_Transpose2dModule_basic",
-    "GridSamplerBasic1_basic",
-    "GridSamplerBasic2_basic",
-    "GridSamplerBasic3_basic",
-    "GridSamplerBasic4_basic",
 }
 
 FX_IMPORTER_TOSA_XFAIL_SET = {
@@ -3579,6 +3581,16 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFloatScalarModule_basic",
     # TODO: The values are extremely close to the golden values, but the test fails because of strict rtol/atol.
     "AtenInstanceNormModuleFp16_basic",
@@ -3619,6 +3631,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "BoolIntTrueModule_basic",
     "BroadcastDynamicDimModule_basic",
     "CeilFloatModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ContainsIntList_False",
     "ContainsIntList_True",
     "Conv2dQInt8PerChannelModule_basic",
@@ -3690,6 +3703,7 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "IndexPutBoolMask4DModule_basic",
     "IndexPutBoolMaskAccumulateModule_basic",
     "IndexPutBoolMaskDynamicModule_basic",
+    "IndexPutEmptyMaskModule_basic",
     "IndexPutMixedIntBoolModule_basic",
     "IndexPutHackedTwin1DFloatAccumulateModule_basic",
     "IndexPutHackedTwin1DIntAccumulateModule_basic",
@@ -3777,7 +3791,6 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "QuantizedDecomposedQuantizePerChannelGroup_basic",
     "QuantizedDecomposedPerChannelGroupGptqSingleCol_basic",
     "QuantizedDecomposedQuantizePerChannelUnsignedZeroPoint_basic",
-    "QuantizedDecomposedQuantizePerTensorUnsigned_basic",
     "QuantizedDecomposedChooseQparamsPerTokenAsymmetric_basic",
     "QuantizedDecomposedChooseQparamsPerTokenSymmetric_basic",
     "QuantizedDecomposedDequantizePerToken3D_basic",
@@ -3946,6 +3959,11 @@ FX_IMPORTER_TOSA_XFAIL_SET = {
     "SortTensorUInt8_basic",
     "ThresholdBackwardUInt8Module_basic",
     "ThresholdUInt8Module_basic",
+    # PyTorch's grid_sampler_2d decomposition computes a source coordinate
+    # one float step away from eager PyTorch's, on the other side of the
+    # nearest-mode rounding tie. Remove once
+    # https://github.com/pytorch/pytorch/issues/207769 is fixed.
+    "GridSamplerNearestNearTie_basic",
 }
 
 ONNX_TOSA_CRASHING_SET = {
@@ -4220,6 +4238,16 @@ ONNX_TOSA_XFAIL_SET = {
     "AtenEmbeddingBagStaticModule_basic",
     "AtenEmbeddingBagSumExample_basic",
     "AtenEmbeddingBagLastBagBoundaryModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF16Module_basic",
+    "AtenEmbeddingBagPaddingIdxModule_basic",
+    "AtenEmbeddingBagNegativePaddingIdxModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsF64Module_basic",
+    "AtenEmbeddingBagPaddingIdxInt32IndicesModule_basic",
+    "AtenEmbeddingBagPaddingIdxStaticModule_basic",
+    "AtenEmbeddingBagPerSampleWeightsPaddingIdxModule_basic",
+    "Aten_EmbeddingBagPaddingIdxModule_basic",
+    "Aten_EmbeddingBagNegativePaddingIdxModule_basic",
     "AtenFloatScalarModule_basic",
     "AtenIntBoolOpConstFalseModule_basic",
     "AtenIntBoolOpConstTrueModule_basic",
@@ -4313,6 +4341,7 @@ ONNX_TOSA_XFAIL_SET = {
     "CollapseRank1DynamicModule_basic",
     "CollapseStaticModule_basic",
     "ConstantBoolParameterModule_basic",
+    "ConstantPadNdEmptyDimModule_basic",
     "ConstantPadNdNegativeModule_basic",
     "ConstantPadNdNegativeModule_positiveAmount",
     "ContainsIntList_False",
